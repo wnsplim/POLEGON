@@ -39,7 +39,6 @@ int main(int argc, const char * argv[]) {
     int spacing = -1;           // thinning interval
     int scaling_rep = 5;        // number of ARG rescaling rounds
     int scaling_bin = 100;      // number of time bins used by the Scaler
-    int scaling_subsample = 10; // number of posterior samples used to estimate the shared rescaling grid
     int num_cores = 1;
     string input_prefix = "", output_prefix = "";
     int seed = 42;              // random seed
@@ -112,15 +111,6 @@ int main(int argc, const char * argv[]) {
             try { scaling_bin = stoi(argv[++i]); }
             catch (const invalid_argument&) {
                 cerr << "Error: -scaling_bin flag expects a number. " << endl; exit(1);
-            }
-        }
-        else if (arg == "-scaling_subsample") {
-            if (i + 1 >= argc || argv[i+1][0] == '-') {
-                cerr << "Error: -scaling_subsample flag cannot be empty. " << endl; exit(1);
-            }
-            try { scaling_subsample = stoi(argv[++i]); }
-            catch (const invalid_argument&) {
-                cerr << "Error: -scaling_subsample flag expects a number. " << endl; exit(1);
             }
         }
         else if (arg == "-input") {
@@ -241,6 +231,9 @@ int main(int argc, const char * argv[]) {
 
     int n_nodes = (int)dag.nodes.size();
     int total_mcmc_iters = num_samples * spacing;
+    Scaler base_scaler;
+    base_scaler.num_bins = scaling_bin;
+    base_scaler.compute_deltas(dag);
 
     // ── memory-safe path: stream unrescaled samples to disk, rescale in batches ──
     if (memory_safe) {
@@ -273,63 +266,42 @@ int main(int argc, const char * argv[]) {
         ofstream samples_file(output_prefix + "_node_samples.txt");
         vector<double> sums;
         if (posterior_mean) sums.assign(n_nodes, 0.0);
-        vector<vector<double>> subsample;
         {
             ifstream raw_in(raw_file);
             ofstream unrescaled_out(unrescaled_file);
-            string out;
-            out.reserve(1 << 22);
-            vector<double> row(n_nodes);
-            int K = min(scaling_subsample, num_samples);
-            int subsample_spacing = max(1, num_samples/K);
-            for (int s = 0; s < num_samples; s++) {
-                for (int j = 0; j < n_nodes; j++)
-                    raw_in >> row[j];
-                for (int j = 0; j < n_nodes; j++)
-                    append_double(out, dag.output_time(j, (row[j] + dag.time_origin) * Ne * g), ' ');
-                out.push_back('\n');
-                flush_if_large(unrescaled_out, out);
-                if (s % subsample_spacing == 0 && (int)subsample.size() < K) subsample.push_back(row);
-            }
-            unrescaled_out.write(out.data(), out.size());
-        }
-
-        vector<Scaler> scalers;
-        {
-            Scaler scaler;
-            scaler.num_bins = scaling_bin;
-            scaler.num_cores = dag.num_cores;
-            scaler.compute_deltas(dag);
-            for (int k = 0; k < scaling_rep; k++) {
-                scaler.rescale(dag, subsample, (int)subsample.size(), Ne * m);
-                Scaler round;
-                round.num_bins = scaling_bin;
-                round.old_grid = scaler.old_grid;
-                round.new_grid = scaler.new_grid;
-                round.scaling_factors = scaler.scaling_factors;
-                scalers.push_back(round);
-                cout << "ARG Rescaling: " << k + 1 << "/" << scaling_rep << endl;
-            }
-        }
-
-        {
-            ifstream raw_in(raw_file);
-            string out;
-            out.reserve(1 << 22);
-            vector<double> row(n_nodes);
-            for (int s = 0; s < num_samples; s++) {
-                for (int j = 0; j < n_nodes; j++)
-                    raw_in >> row[j];
-                for (Scaler &st : scalers)
-                    st.apply_scaling_factors(dag, row);
-                for (int j = 0; j < n_nodes; j++) {
-                    double t = dag.output_time(j, (row[j] + dag.time_origin) * Ne * g);
-                    append_double(out, t, ' ');
-                    if (posterior_mean) sums[j] += t;
+            string raw_text, out;
+            vector<vector<double>> batch(dag.num_cores, vector<double>(n_nodes));
+            int done_count = 0;
+            while (done_count < num_samples) {
+                int actual = min(dag.num_cores, num_samples - done_count);
+                for (int s = 0; s < actual; s++) {
+                    for (int j = 0; j < n_nodes; j++) {
+                        raw_in >> batch[s][j];
+                        append_double(raw_text, dag.output_time(j, (batch[s][j] + dag.time_origin) * Ne * g), ' ');
+                    }
+                    raw_text.push_back('\n');
                 }
-                out.push_back('\n');
+                flush_if_large(unrescaled_out, raw_text);
+                #pragma omp parallel for schedule(dynamic,1) num_threads(actual)
+                for (int s = 0; s < actual; s++) {
+                    Scaler scaler = base_scaler;
+                    for (int k = 0; k < scaling_rep; k++)
+                        scaler.rescale(dag, batch[s], Ne * m);
+                }
+                for (int s = 0; s < actual; s++) {
+                    for (int j = 0; j < n_nodes; j++) {
+                        double t = dag.output_time(j, (batch[s][j] + dag.time_origin) * Ne * g);
+                        append_double(out, t, ' ');
+                        if (posterior_mean) sums[j] += t;
+                    }
+                    out.push_back('\n');
+                    done_count++;
+                    if (done_count % 10 == 0 || done_count == num_samples)
+                        cout << "ARG Rescaling: " << done_count << "/" << num_samples << endl;
+                }
                 flush_if_large(samples_file, out);
             }
+            unrescaled_out.write(raw_text.data(), raw_text.size());
             samples_file.write(out.data(), out.size());
         }
         samples_file.close();
@@ -370,13 +342,19 @@ int main(int argc, const char * argv[]) {
         return 0;
     }
 
-    Scaler scaler;
-    scaler.num_bins = scaling_bin;
-    scaler.num_cores = dag.num_cores;
-    scaler.compute_deltas(dag);
-    for (int k = 0; k < scaling_rep; k++) {
-        scaler.rescale(dag, all_raw, scaling_subsample, Ne * m);
-        cout << "ARG Rescaling: " << k + 1 << "/" << scaling_rep << endl;
+    int done_count = 0;
+    #pragma omp parallel for schedule(dynamic,1) num_threads(dag.num_cores)
+    for (int s = 0; s < num_samples; s++) {
+        Scaler scaler = base_scaler;
+        for (int k = 0; k < scaling_rep; k++)
+            scaler.rescale(dag, all_raw[s], Ne * m);
+        int cnt;
+        #pragma omp atomic capture
+        cnt = ++done_count;
+        if (cnt % 10 == 0 || cnt == num_samples) {
+            #pragma omp critical
+            cout << "ARG Rescaling: " << cnt << "/" << num_samples << endl;
+        }
     }
 
     ofstream samples_file(output_prefix + "_node_samples.txt");

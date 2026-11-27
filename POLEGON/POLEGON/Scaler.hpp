@@ -17,11 +17,9 @@ class Scaler {
 public:
 
     int num_bins = 100;
-    int num_cores = 1;
 
     vector<double> node_deltas = {};
-    vector<size_t> sorted_order = {};
-    vector<double> sorted_times = {};
+    vector<int> sorted_order = {};
     vector<double> rates = {};
     vector<double> accumulated_arg_length = {};
     vector<double> old_grid = {};
@@ -33,12 +31,12 @@ public:
     Scaler();
 
     void compute_deltas(DAG &dag);
-    void compute_accumulated_arg_length(const vector<vector<double>> &samples);
-    void compute_old_grid();
+    void compute_accumulated_arg_length(const vector<double> &times);
+    void compute_old_grid(const vector<double> &times);
     void compute_new_grid(double theta);
     void map_mutations(DAG &dag, const vector<double> &times);
     void apply_scaling_factors(DAG &dag, vector<double> &times) const;
-    void rescale(DAG &dag, vector<vector<double>> &samples, int subsample, double theta);
+    void rescale(DAG &dag, vector<double> &times, double theta);
 
 };
 
