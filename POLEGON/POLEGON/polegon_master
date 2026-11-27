@@ -190,116 +190,37 @@ def write_muts(ts, mut_file):
                                  parent[record[on_edge]], np.ones(on_edge.sum())])
     np.savetxt(mut_file, mut_table)
 
-def read_ARG(node_file, edge_file):
-    node_time = np.loadtxt(node_file)
-    edge_span = np.loadtxt(edge_file)
-    edge_span = edge_span[edge_span[:, 2] >= 0, :]
-    length = max(edge_span[:, 1])
-    tables     = tskit.TableCollection(sequence_length=length)
-    node_table = tables.nodes
-    edge_table = tables.edges
-
-    parent_set = set(edge_span[:, 2].astype(int))
-    for i, t in enumerate(node_time):
-        if i not in parent_set:
-            node_table.add_row(flags=tskit.NODE_IS_SAMPLE, time=t)
-        else:
-            node_table.add_row(time=t)
-
-    parent_indices = np.array(edge_span[:, 2], dtype=np.int32)
-    child_indices  = np.array(edge_span[:, 3], dtype=np.int32)
-    edge_table.set_columns(
-        left=edge_span[:, 0], right=edge_span[:, 1],
-        parent=parent_indices, child=child_indices
-    )
-    for i in range(len(parent_indices)):
-        j, k = int(parent_indices[i]), int(child_indices[i])
-        if node_time[j] <= node_time[k]:
-            print(j, k, node_time[j], node_time[k])
-    for i in range(edge_span.shape[0]):
-        if edge_span[i, 0] >= edge_span[i, 1]:
-            print(edge_span[i, :])
+def read_mts(input_ts, node_file):
+    tables = input_ts.dump_tables()
+    tables.nodes.time = np.loadtxt(node_file)
+    tables.mutations.time = np.full(tables.mutations.num_rows, tskit.UNKNOWN_TIME)
     tables.sort()
-    return tables
-
-
-def read_mutation(tables, mutation_file):
-    mutations = np.loadtxt(mutation_file)
-    n = mutations.shape[0]
-    mut_pos = -1
-    site_id = 0
-    for i in range(n):
-        if mutations[i, 0] != mut_pos and mutations[i, 0] < tables.sequence_length:
-            tables.sites.add_row(position=mutations[i, 0], ancestral_state='0')
-            mut_pos = mutations[i, 0]
-        site_id = tables.sites.num_rows - 1
-        tables.mutations.add_row(
-            site=site_id,
-            node=int(mutations[i, 1]),
-            derived_state=str(int(mutations[i, 3]))
-        )
-    return
-
-
-def read_mts(node_file, branch_file, mutation_file, label_source=None):
-    tables = read_ARG(node_file, branch_file)
-    read_mutation(tables, mutation_file)
     tables.build_index()
-    tables.compute_mutation_parents()
-    if label_source is not None and tables.nodes.num_rows == label_source.num_nodes:
-        src = label_source.tables
+    src = input_ts.tables
 
-        def _dec(meta):
-            return meta.decode().strip() if isinstance(meta, (bytes, bytearray)) else str(meta).strip()
+    def _dec(meta):
+        return meta.decode().strip() if isinstance(meta, (bytes, bytearray)) else str(meta).strip()
 
-        tables.individuals.metadata_schema = src.individuals.metadata_schema
-        tables.individuals.set_columns(
-            flags=src.individuals.flags,
-            location=src.individuals.location,
-            location_offset=src.individuals.location_offset,
-            parents=src.individuals.parents,
-            parents_offset=src.individuals.parents_offset,
-            metadata=src.individuals.metadata,
-            metadata_offset=src.individuals.metadata_offset,
-        )
-
-        ind_name = {ind.id: _dec(ind.metadata) for ind in label_source.individuals()
-                    if _dec(ind.metadata)}
-        to_generate = [
-            s for s in label_source.samples()
-            if int(src.nodes.individual[s]) in ind_name and not label_source.node(s).metadata
-        ]
-
-        if not to_generate:
-            tables.nodes.metadata_schema = src.nodes.metadata_schema
-            tables.nodes.set_columns(
-                flags=tables.nodes.flags,
-                time=tables.nodes.time,
-                population=tables.nodes.population,
-                individual=src.nodes.individual,
-                metadata=src.nodes.metadata,
-                metadata_offset=src.nodes.metadata_offset,
-            )
-        else:
-            mb, mo = src.nodes.metadata, src.nodes.metadata_offset
-            node_meta = [bytes(mb[mo[i]:mo[i + 1]]) for i in range(src.nodes.num_rows)]
-            buckets = {}
-            for s in label_source.samples():
-                iid = int(src.nodes.individual[s])
-                if iid in ind_name:
-                    buckets.setdefault(iid, []).append(int(s))
-            for iid, nodes in buckets.items():
-                for k, s in enumerate(sorted(nodes)):
-                    if not node_meta[s]:
-                        node_meta[s] = f"{ind_name[iid]}_{k}".encode()
-            tables.nodes.metadata_schema = tskit.MetadataSchema.null()
-            tables.nodes.set_columns(
-                flags=tables.nodes.flags,
-                time=tables.nodes.time,
-                population=tables.nodes.population,
-                individual=src.nodes.individual,
-            )
-            tables.nodes.packset_metadata(node_meta)
+    ind_name = {ind.id: _dec(ind.metadata) for ind in input_ts.individuals()
+                if _dec(ind.metadata)}
+    to_generate = [
+        s for s in input_ts.samples()
+        if int(src.nodes.individual[s]) in ind_name and not input_ts.node(s).metadata
+    ]
+    if to_generate:
+        mb, mo = src.nodes.metadata, src.nodes.metadata_offset
+        node_meta = [bytes(mb[mo[i]:mo[i + 1]]) for i in range(src.nodes.num_rows)]
+        buckets = {}
+        for s in input_ts.samples():
+            iid = int(src.nodes.individual[s])
+            if iid in ind_name:
+                buckets.setdefault(iid, []).append(int(s))
+        for iid, nodes in buckets.items():
+            for k, s in enumerate(sorted(nodes)):
+                if not node_meta[s]:
+                    node_meta[s] = f"{ind_name[iid]}_{k}".encode()
+        tables.nodes.metadata_schema = tskit.MetadataSchema.null()
+        tables.nodes.packset_metadata(node_meta)
     return tables.tree_sequence()
 
 
@@ -316,12 +237,7 @@ def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_sourc
               f"(skipping {output_prefix}.trees). "
               f"This is expected with -scaling_rep 0 or -no_mean.")
         return
-    new_ts = read_mts(
-        new_node_file,
-        f"{work_prefix}_branches.txt",
-        f"{work_prefix}_muts.txt",
-        label_source=label_source,
-    )
+    new_ts = read_mts(label_source, new_node_file)
     new_ts.dump(output_prefix + ".trees")
 
 
