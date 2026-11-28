@@ -5,7 +5,7 @@ POLEGON stands for **P**rior-**O**blivious **L**ength **E**stimation in **G**ene
 The details of the algorithms can be found at: https://doi.org/10.1073/pnas.2504461122, which is also the citation source.
 
 # Input and output
-POLEGON takes .trees files with tskit tree sequence format (of course there need to be mutations in it!). If the edges carry the metadata `expected_mutations` and `informed_bases`, as SINGER's `convert_to_tskit.py` writes them, POLEGON uses these counts in place of the mutations. With `informed_bases` from SINGER, POLEGON empties every stretch whose local root has no informed base on its child edges, which otherwise will lead to improper posterior. By default it writes all posterior samples to `<output>_node_samples.txt` and the posterior mean tree sequence to `<output>.trees`.
+POLEGON accepts `.trees` files in the tskit tree sequence format, which must contain mutations. If the edges carry the metadata `expected_mutations` and `informed_bases`, as written by SINGER's `convert_to_tskit.py`, POLEGON uses these counts in place of the recorded mutations. The `informed_bases` metadata from SINGER accounts for the absence of mutation information due to missing data in the input sequences. When this metadata is available, POLEGON removes local trees whose root has no informed bases on any of its child edges, as retaining such trees would lead to an improper posterior under the uniform prior. This results in empty genomic intervals in the output tree sequence. By default, POLEGON writes all posterior samples to `<output>_node_samples.txt` and the posterior mean tree sequence to `<output>.trees`.
 
 # Basic usage
 Fixated on the topology, POLEGON can generate you the posterior samples of the ARG and the posterior average of them.
