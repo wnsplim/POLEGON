@@ -512,13 +512,22 @@ void DAG::load_windows(const vector<double> &branch_table, const vector<double> 
         rows.push_back({x, y, (int)p, (int)c, with_counts ? counts_table[2*r] : 0, with_counts ? counts_table[2*r + 1] : y - x});
         L = max(L, y);
     }
-    num_windows = (int)ceil(L/window);
+    if (window_edges.empty()) {
+        for (int g = 0; g <= (int)ceil(L/window); g++) window_edges.push_back(g*window);
+    } else {
+        while (window_edges.size() > 2 && window_edges[window_edges.size() - 2] >= L) window_edges.pop_back();
+    }
+    num_windows = (int)window_edges.size() - 1;
+    auto window_of = [&](double x) {
+        return (int)(std::upper_bound(window_edges.begin(), window_edges.end(), x) - window_edges.begin()) - 1;
+    };
     double mean = mm ? mm->mean_rate() : 1;
     unordered_map<long long, int> index;
     for (const Row &r : rows) {
-        int lo = (int)floor(r.x/window), hi = (int)ceil(r.y/window) - 1;
+        int lo = window_of(r.x);
+        int hi = (int)(std::lower_bound(window_edges.begin(), window_edges.end(), r.y) - window_edges.begin()) - 1;
         for (int g = lo; g <= hi; g++) {
-            double a0 = max(r.x, g*window), b0 = min(r.y, (g + 1)*window);
+            double a0 = max(r.x, window_edges[g]), b0 = min(r.y, window_edges[g + 1]);
             if (b0 <= a0) continue;
             double share = (b0 - a0)/(r.y - r.x);
             double expo = with_counts ? r.a*share : b0 - a0;
@@ -547,7 +556,7 @@ void DAG::load_windows(const vector<double> &branch_table, const vector<double> 
     for (size_t r = 0; r < mut_table.size(); r += 4) {
         double pos = mut_table[r], n1 = mut_table[r + 1], n2 = mut_table[r + 2];
         if (n2 < 0) continue;
-        long long key = ((long long)n1*n + (long long)n2)*num_windows + (long long)floor(pos/window);
+        long long key = ((long long)n1*n + (long long)n2)*num_windows + window_of(pos);
         auto it = index.find(key);
         if (it == index.end()) continue;
         piece_mut[it->second]++;
@@ -572,5 +581,5 @@ void DAG::load_windows(const vector<double> &branch_table, const vector<double> 
         }
         window_start[v + 1] = (int)window_index.size();
     }
-    cout << "Windows: " << num_windows << " of " << window << " bp, " << piece_lower.size() << " edge-window pieces" << endl;
+    cout << "Windows: " << num_windows << ", " << piece_lower.size() << " edge-window pieces" << endl;
 }

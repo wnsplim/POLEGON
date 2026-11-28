@@ -4,12 +4,10 @@
 # Modified by Wonseop Lim on 08/15/26.
 
 import numpy as np
-import pandas as pd
 import argparse
 import os
 import sys
 import subprocess
-import tempfile
 import threading
 import tskit
 
@@ -272,7 +270,7 @@ def _run_polegon_binary(polegon_command, tables, label_source, stretches):
 
 def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bin,
                           old_ts,
-                          output_prefix, tip_ages_file, gen_time, seed, cores, Ne=None, extra=()):
+                          output_prefix, tip_ages_file, gen_time, seed, cores, extra=()):
     counts = has_counts(old_ts)
     stretches, keep, table = [], None, None
     if counts:
@@ -287,8 +285,7 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
             if gen_time is None:
                 sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
             ages_ordered = [age * gen_time for age in ages_ordered]
-    if Ne is None:
-        Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
+    Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
     script_dir    = os.path.dirname(os.path.realpath(__file__))
     polegon_binary = os.path.join(script_dir, 'polegon')
     polegon_command = [
@@ -312,7 +309,7 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
 
 def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, scaling_bin,
                          old_ts, output_prefix, tip_ages_file,
-                         gen_time, seed, cores, Ne=None, extra=()):
+                         gen_time, seed, cores, extra=()):
     counts = has_counts(old_ts)
     stretches, keep, table = [], None, None
     if counts:
@@ -328,8 +325,7 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
             if gen_time is None:
                 sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
             ages_ordered = [age * gen_time for age in ages_ordered]
-    if Ne is None:
-        Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
+    Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
     script_dir    = os.path.dirname(os.path.realpath(__file__))
     polegon_binary = os.path.join(script_dir, 'polegon')
     polegon_command = [
@@ -367,76 +363,6 @@ def read_blocks(blocks_file, length):
             blocks.append((left, right))
     if not blocks or blocks[-1][1] < length:
         sys.exit(f"Error: -blocks {blocks_file}: the blocks end before the sequence length {length:.0f}.")
-    return [(left, min(right, length)) for left, right in blocks if left < length]
-
-
-def cut(ts, left, right):
-    part = ts.keep_intervals([[left, right]], simplify=False).dump_tables()
-    if has_counts(ts):
-        e = ts.tables.edges
-        ov = np.flatnonzero((e.left < right) & (e.right > left))
-        lo, hi = np.maximum(e.left[ov], left), np.minimum(e.right[ov], right)
-        md = [bytes(e.metadata[e.metadata_offset[i]:e.metadata_offset[i + 1]]) for i in ov]
-        for k in np.flatnonzero(hi - lo < e.right[ov] - e.left[ov]):
-            d = e.metadata_schema.decode_row(md[k])
-            share = (hi[k] - lo[k]) / (e.right[ov[k]] - e.left[ov[k]])
-            d['expected_mutations'] *= share
-            d['informed_bases'] *= share
-            md[k] = e.metadata_schema.validate_and_encode_row(d)
-        data, offset = tskit.pack_bytes(md)
-        part.edges.set_columns(left=lo, right=hi, parent=e.parent[ov], child=e.child[ov],
-                               metadata=data, metadata_offset=offset)
-    return part
-
-
-def stitch(outputs, n):
-    parts = [o.dump_tables() for o in outputs]
-    base = parts[0].copy()
-    base.edges.clear()
-    base.mutations.clear()
-    base.sites.clear()
-    base.nodes.truncate(n)
-    for part in parts:
-        mapping = np.full(part.nodes.num_rows, tskit.NULL, np.int32)
-        mapping[:n] = np.arange(n)
-        base.union(part, mapping, add_populations=False, check_shared_equality=False, record_provenance=False)
-        ancestral = tskit.unpack_strings(part.sites.ancestral_state, part.sites.ancestral_state_offset)
-        derived = tskit.unpack_strings(part.mutations.derived_state, part.mutations.derived_state_offset)
-        md, mo = part.mutations.metadata, part.mutations.metadata_offset
-        site_of = {p: k for k, p in enumerate(base.sites.position)}
-        for m in np.flatnonzero(part.mutations.node < n):
-            s = part.mutations.site[m]
-            p = part.sites.position[s]
-            if p not in site_of:
-                site_of[p] = base.sites.add_row(p, ancestral[s])
-            base.mutations.add_row(site=site_of[p], node=part.mutations.node[m], derived_state=derived[m],
-                                   metadata=base.mutations.metadata_schema.decode_row(bytes(md[mo[m]:mo[m + 1]])))
-    base.sort()
-    base.build_index()
-    base.compute_mutation_parents()
-    return base.tree_sequence()
-
-
-def merge(prefixes, output, n):
-    files = [open(p + "_node_samples.txt") for p in prefixes]
-    with open(output + "_node_samples.txt", 'w') as out:
-        for rows in zip(*files):
-            out.write(rows[0][:-1] + ''.join(r.split(' ', n)[n][:-1] for r in rows[1:]) + '\n')
-    for f in files:
-        f.close()
-
-
-def whole_input_Ne(ts, m, mutation_map, tip_ages_file, gen_time):
-    rate = m if mutation_map is None else average_mutation_rate(mutation_map)
-    if tip_ages_file is not None:
-        ages_ordered = tip_ages_to_ordered(tip_ages_file, ts)
-    else:
-        ages_ordered = extract_tip_ages_from_ts(ts)
-        if ages_ordered is not None:
-            if gen_time is None:
-                sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
-            ages_ordered = [age * gen_time for age in ages_ordered]
-    return estimate_Ne(ts, rate, ages_ordered, gen_time)
 
 
 def main():
@@ -462,9 +388,7 @@ def main():
     parser.add_argument('-output', type=str, required=True,
                         help='Prefix for the output .trees file.')
     parser.add_argument('-tip_ages', type=str, required=False, default=None,
-                        help='Tip ages file (column count auto-detected): one column '
-                             '(calendar_age_BP per diploid sample, in VCF sample order) or two columns '
-                             '(sample_name calendar_age_BP).')
+                        help='Tip ages file with two columns (sample_name calendar_age_BP).')
     parser.add_argument('-g', type=float, required=False, default=None,
                         help='Generation time in years. Required when -tip_ages is provided.')
     parser.add_argument('-seed', type=int, required=False, default=42,
@@ -487,61 +411,33 @@ def main():
     if args.tip_ages is not None and args.g is None:
         parser.error("-g is required when -tip_ages is provided.")
 
-    def run(ts, output_prefix, seed, Ne=None, extra=()):
-        os.makedirs(os.path.dirname(os.path.abspath(output_prefix)), exist_ok=True)
-        if args.m_map is not None:
-            return polegon_map_workflow(
-                args.m_map, args.burn_in, args.n_samples, args.thin,
-                args.scaling_rep, args.scaling_bin,
-                ts, output_prefix,
-                args.tip_ages, args.g, seed, args.cores, Ne, extra
-            )
-        return polegon_rate_workflow(
-            args.m, args.burn_in, args.n_samples, args.thin,
-            args.scaling_rep, args.scaling_bin,
-            ts, output_prefix,
-            args.tip_ages, args.g, seed, args.cores, Ne, extra
-        )
-
     ts = tskit.load(args.input)
     if ts.num_mutations == 0:
         sys.exit("Error: the input has no mutations.")
-    if args.blocks in ("off", "auto"):
-        extra = ()
-        if args.blocks == "auto":
-            if args.folds < 2:
-                parser.error("-folds must be at least 2.")
-            extra = ["-blocks_auto", "-folds", str(args.folds)]
-        new_ts = run(ts, args.output, args.seed, extra=extra)
-        if new_ts is not None:
-            new_ts.dump(args.output + ".trees")
-        return
-    length = ts.sequence_length
-    try:
-        step = float(args.blocks) * 1e6
-        blocks = [(x, min(x + step, length)) for x in np.arange(0, length, step)]
-    except ValueError:
-        blocks = read_blocks(args.blocks, length)
-    Ne = whole_input_Ne(ts, args.m, args.m_map, args.tip_ages, args.g)
-    samples = ts.samples()
-    out_dir = os.path.dirname(os.path.abspath(args.output))
-    os.makedirs(out_dir, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
-        prefixes, outputs = [], []
-        for b, (left, right) in enumerate(blocks):
-            part = cut(ts, left, right)
-            if part.edges.num_rows == 0:
-                continue
-            nodes = np.union1d(part.edges.parent, part.edges.child)
-            part.subset(np.concatenate([samples, np.setdiff1d(nodes, samples)]),
-                        reorder_populations=False, remove_unreferenced=False)
-            part.sort()
-            prefix = os.path.join(tmp, f"block{b}")
-            outputs.append(run(part.tree_sequence(), prefix, args.seed + b, Ne))
-            prefixes.append(prefix)
-        merge(prefixes, args.output, len(samples))
-        if all(o is not None for o in outputs):
-            stitch(outputs, len(samples)).dump(args.output + ".trees")
+    extra = ()
+    if args.blocks == "auto":
+        if args.folds < 2:
+            parser.error("-folds must be at least 2.")
+        extra = ["-blocks_auto", "-folds", str(args.folds)]
+    elif args.blocks != "off":
+        try:
+            length = float(args.blocks) * 1e6
+        except ValueError:
+            read_blocks(args.blocks, ts.sequence_length)
+            extra = ["-blocks_file", args.blocks]
+        else:
+            if length <= 0:
+                parser.error("-blocks: the block length must be positive.")
+            extra = ["-blocks_length", f"{length}"]
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    if args.m_map is not None:
+        workflow, rate = polegon_map_workflow, args.m_map
+    else:
+        workflow, rate = polegon_rate_workflow, args.m
+    new_ts = workflow(rate, args.burn_in, args.n_samples, args.thin, args.scaling_rep, args.scaling_bin,
+                      ts, args.output, args.tip_ages, args.g, args.seed, args.cores, extra)
+    if new_ts is not None:
+        new_ts.dump(args.output + ".trees")
 
 if __name__ == "__main__":
     main()

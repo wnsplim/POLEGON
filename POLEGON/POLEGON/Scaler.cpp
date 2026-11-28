@@ -274,13 +274,6 @@ int fold_of(std::mt19937_64 &r, int folds) {
 
 }
 
-void Scaler::load_fixed_regions(const DAG &dag, string blocks_file) {
-    ifstream fin(blocks_file);
-    double left, right;
-    while (fin >> left >> right)
-        fixed_regions.push_back({(int)llround(left/dag.window), min(dag.num_windows, (int)llround(right/dag.window))});
-}
-
 void Scaler::map_cells(const DAG &dag, const vector<double> &times, const vector<double> &w, bool rate,
                        vector<double> &out, const vector<int> *fold) const {
     int B = num_bins, G = dag.num_windows * (fold ? folds : 1);

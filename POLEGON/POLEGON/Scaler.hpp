@@ -44,7 +44,6 @@ public:
     void rescale(DAG &dag, vector<double> &times, double theta);
 
     void lift(DAG &dag, vector<double> &times) const;
-    void load_fixed_regions(const DAG &dag, string blocks_file);
     void map_cells(const DAG &dag, const vector<double> &times, const vector<double> &w, bool rate,
                    vector<double> &out, const vector<int> *fold = nullptr) const;
     vector<pair<int, int>> choose_regions(const DAG &dag, const vector<double> &times, double theta,

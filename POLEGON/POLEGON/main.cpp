@@ -72,6 +72,7 @@ int main(int argc, const char * argv[]) {
     int mean_fd = -1;
     bool blocks_auto = false;
     string blocks_file = "";
+    double blocks_length = 0;
     int folds = 5;
     double window = 1e5;
 
@@ -173,6 +174,9 @@ int main(int argc, const char * argv[]) {
             }
             blocks_file = argv[++i];
         }
+        else if (arg == "-blocks_length") {
+            blocks_length = stod(argv[++i]);
+        }
         else if (arg == "-folds") {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -folds flag cannot be empty. " << endl; exit(1);
@@ -269,12 +273,19 @@ int main(int argc, const char * argv[]) {
     Scaler base_scaler;
     base_scaler.num_bins = scaling_bin;
     base_scaler.compute_deltas(dag);
-    bool regions = blocks_auto || !blocks_file.empty();
+    bool regions = blocks_auto || !blocks_file.empty() || blocks_length > 0;
     if (regions) {
         base_scaler.folds = folds;
-        dag.window = window;
+        dag.window = blocks_length > 0 ? blocks_length : window;
+        if (!blocks_file.empty()) {
+            ifstream fin(blocks_file);
+            double left, right = 0;
+            while (fin >> left >> right) dag.window_edges.push_back(left);
+            dag.window_edges.push_back(right);
+        }
         dag.load_windows(branch_table, counts_table, mut_table, map_file.empty() ? nullptr : &mm);
-        if (!blocks_file.empty()) base_scaler.load_fixed_regions(dag, blocks_file);
+        if (!blocks_auto)
+            for (int w = 0; w < dag.num_windows; w++) base_scaler.fixed_regions.push_back({w, w + 1});
     }
 
     vector<vector<double>> all_raw(num_samples, vector<double>(n_nodes));

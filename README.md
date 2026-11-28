@@ -4,6 +4,8 @@ POLEGON stands for **P**rior-**O**blivious **L**ength **E**stimation in **G**ene
 
 The details of the algorithms can be found at: https://doi.org/10.1073/pnas.2504461122, which is also the citation source.
 
+The Python script needs numpy and tskit. `pyproject.toml` lists them and `uv.lock` pins their versions. To install them with [uv](https://docs.astral.sh/uv/), run `uv sync` in this folder, then run `polegon_master` with `uv run python`.
+
 # Input and output
 POLEGON accepts `.trees` files in the tskit tree sequence format, which must contain mutations. If the edges carry the metadata `expected_mutations` and `informed_bases`, as written by SINGER's `convert_to_tskit.py`, POLEGON uses these counts in place of the recorded mutations. The `informed_bases` metadata from SINGER accounts for the absence of mutation information due to missing data in the input sequences. When this metadata is available, POLEGON removes local trees whose root has no informed bases on any of its child edges, as retaining such trees would lead to an improper posterior under the uniform prior. This results in empty genomic intervals in the output tree sequence. By default, POLEGON writes all posterior samples to `<output>_node_samples.txt` and the posterior mean tree sequence to `<output>.trees`.
 
@@ -55,7 +57,7 @@ polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks
 
 POLEGON cuts the genome into windows of 100 kb and merges adjacent windows into regions. It chooses the number of regions by cross-validation: the mutations are split at random into `-folds` parts. Each region then gets its own rescaling.
 
-With `-blocks off`, POLEGON rescales the whole input using the shared rescaling factor. With a block length or a block file, POLEGON dates and rescales each block of the genome on its own. Give the block length in Mb:
+With `-blocks off`, POLEGON rescales the whole input using the shared rescaling factor. With a block length or a block file, each block becomes a region which gets its own rescaling factor. Give the block length in Mb:
 
 ```
 polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks 1

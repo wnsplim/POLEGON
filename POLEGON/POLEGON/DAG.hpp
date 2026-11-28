@@ -62,6 +62,7 @@ public:
     vector<double> non_root_lambda  = {};
 
     double window = 1e5;
+    vector<double> window_edges = {};
     int num_windows = 0;
     vector<int>    piece_lower = {}, piece_upper = {}, piece_window = {}, piece_mut = {};
     vector<double> piece_exposure = {}, piece_span = {}, piece_count = {};
