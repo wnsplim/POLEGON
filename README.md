@@ -32,11 +32,9 @@ The following details to these arguments can be displayed if you simply type `po
 |**-thin**|optional|the number of thinning iterations in MCMC. Default: 10|
 |**-scaling_rep**|optional|the number of ARG rescaling steps after MCMC. Default: 5|
 |**-scaling_bin**|optional|the number of time bins used for ARG rescaling. Default: 100|
-|**-tip_ages**|conditionally required|file of sample ages, in either of two auto-detected formats: one column (one age per diploid sample, in VCF sample order) or two columns (`name  calendar_age_BP`, where `name` is a diploid sample name). Required for heterochronous (ancient DNA) data. Tip ages supplied via this flag are prioritized, even when the input ARG already contains tip age information.|
+|**-tip_ages**|conditionally required|file of sample ages with two columns (`name  calendar_age_BP`, where `name` is a diploid sample name). Required for heterochronous (ancient DNA) data. Tip ages supplied via this flag are prioritized, even when the input ARG already contains tip age information.|
 |**-seed**|optional|random seed for the MCMC. Default: 42|
-|**-cores**|optional|number of CPU cores for parallel chromatic Gibbs MCMC. Default: 1|
-|**-no_mean**|optional|skip computing the posterior mean node ages.|
-|**-memory_safe**|optional|flush unrescaled samples to disk during MCMC and rescale in batches of `-cores` samples at a time. Uses O(cores × nodes) peak memory instead of the default O(samples × nodes).|
+|**-cores**|optional|number of CPU cores to use. Default: 1|
 
 If you want to use a mutation map, rather than a constant mutation rate along the genome, the mutation map file should be formatted as follows:
 
@@ -84,9 +82,7 @@ For data sets containing samples from different time points (e.g., ancient DNA),
 polegon_master -m mutation_rate -input input.trees -output output_prefix -tip_ages ages.txt -g 29
 ```
 
-The tip ages file can be given in two formats, with the column count detected automatically. Ages are in calendar years before present, one per diploid sample (the age is applied to both of the sample's haplotypes).
-
-With **two columns** (`name  calendar_age_BP`), each age is matched by `name` to a labeled diploid sample (e.g. `tsk_0`); this requires the tree sequence to carry sample labels. Example:
+The tip ages file has two columns (`name  calendar_age_BP`). Ages are in calendar years before present, one per diploid sample (the age is applied to both of the sample's haplotypes). Each age is matched by `name` to a labeled diploid sample (e.g. `tsk_0`); this requires the tree sequence to carry sample labels. Example:
 
 ```
 tsk_0    0
@@ -94,15 +90,4 @@ tsk_1    3500
 tsk_2    8000
 ```
 
-With **one column**, give ages positionally in VCF sample order, one row per diploid sample. Use this when the tree sequence has no sample labels, such as raw SINGER output where the haplotypes are enumerated `0…n-1`. The same three diploid samples:
-
-```
-0
-3500
-8000
-```
-
-You can skip supplying the tip ages file if the input ARG tips already have the correct ages assigned.
-
-# Suggestions from the developers
-- By default, all MCMC samples are held in memory before rescaling: O(samples × nodes). Use `-memory_safe` flag to flush samples to disk and rescale in batches of `-cores`, reducing peak memory to O(cores × nodes) at the cost of slower runtime.
+You can skip supplying the tip ages file if the input ARG tips already have the correct ages assigned. SINGER output carries the tip ages of its run, so it needs only `-g`.

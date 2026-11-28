@@ -7,7 +7,6 @@
 //
 
 #include <cassert>
-#include <sstream>
 #include <set>
 #include <unordered_set>
 #include <omp.h>
@@ -17,36 +16,16 @@ DAG::DAG(double n) {
     Ne = n;
 }
 
-void DAG::load_dag(string node_file, string branch_file, string counts_file) {
-    load_nodes(node_file);
-    load_branches(branch_file, counts_file);
+void DAG::load_dag(const vector<double> &node_table, const vector<double> &branch_table,
+                   const vector<double> &counts_table, Mutation_map *mm) {
+    load_nodes(node_table);
+    load_branches(branch_table, counts_table, mm);
 }
 
-void DAG::load_dag(string node_file, string branch_file, Mutation_map &mm, string counts_file) {
-    load_nodes(node_file);
-    load_branches(branch_file, mm, counts_file);
-}
-
-void DAG::map_mutations(string mut_file) {
-    ifstream fin(mut_file);
-    if (!fin.good()) {
-        cerr << "input file not found" << endl;
-        exit(1);
-    }
-    double pos;
-    double n1;
-    double n2;
-    double s;
-    Node *ln;
-    Node *un;
-    Branch *b;
-    while (fin >> pos >> n1 >> n2 >> s) {
-        if (n2 >= 0) {
-            ln = nodes[(int) n1];
-            un = nodes[(int) n2];
-            b = search_branch(ln, un);
-            b->mutation_count += 1;
-        }
+void DAG::map_mutations(const vector<double> &mut_table) {
+    for (size_t r = 0; r < mut_table.size(); r += 4) {
+        double n1 = mut_table[r + 1], n2 = mut_table[r + 2];
+        if (n2 >= 0) search_branch(nodes[(int) n1], nodes[(int) n2])->mutation_count += 1;
     }
 }
 
@@ -86,23 +65,14 @@ void DAG::compute_root_lambda() {
     }
 }
 
-// Adjusts ARG for heterochronous samples
-void DAG::apply_tip_ages(string tip_ages_file, double gen_time) {
-    ifstream fin(tip_ages_file);
-    if (!fin.good()) {
-        cerr << "tip_ages file not found: " << tip_ages_file << endl;
-        exit(1);
-    }
+void DAG::apply_tip_ages(const vector<double> &tip_ages, double gen_time) {
     vector<double> tip_ages_coal;
-    double age_years;
     double min_age = numeric_limits<double>::infinity();
     sample_output_ages.assign(nodes.size(), 0.0);
+    size_t next = 0;
     for (int i = 0; i < (int)nodes.size(); i++) {
         if (nodes[i]->is_sample) {
-            if (!(fin >> age_years)) {
-                cerr << "tip_ages file has fewer entries than the number of tips in the ARG" << endl;
-                exit(1);
-            }
+            double age_years = tip_ages[next++];
             sample_output_ages[i] = age_years;
             double age_coal = age_years / (gen_time * Ne);
             tip_ages_coal.push_back(age_coal);
@@ -143,7 +113,6 @@ void DAG::compute_coloring() {
         return parent_start[i] == parent_start[i+1] && child_start[i] == child_start[i+1];
     }), perm_cache.end());
 
-    // Build deduplicated adjacency
     vector<vector<int>> adj(n);
     for (int i : perm_cache) {
         for (int k = parent_start[i]; k < parent_start[i+1]; k++) {
@@ -247,38 +216,6 @@ double DAG::output_time(int i, double converted) const {
     return nodes[i]->is_sample ? sample_output_ages[i] : converted;
 }
 
-void DAG::posterior_average(string samples_file, string output_file) {
-    ifstream fin(samples_file);
-    int n = nodes.size();
-    vector<double> sums(n, 0.0);
-    int count = 0;
-    string line;
-    while (getline(fin, line)) {
-        if (line.empty()) continue;
-        istringstream iss(line);
-        for (int i = 0; i < n; i++) {
-            double val;
-            iss >> val;
-            sums[i] += val;
-        }
-        count++;
-    }
-    fin.close();
-    ofstream fout(output_file);
-    for (int i = 0; i < n; i++) {
-        fout << setprecision(numeric_limits<double>::max_digits10) << sums[i] / count << "\n";
-    }
-    fout.close();
-}
-
-void DAG::write_node_ages(string filename, double gen_time) {
-    ofstream file;
-    file.open(filename);
-    for (Node *n : nodes) {
-        file << std::setprecision(std::numeric_limits<double>::max_digits10) << output_time(n->index, (n->time + time_origin)*Ne*gen_time) << "\n";
-    }
-    file.close();
-}
 
 double DAG::lower_bound(int i) {
     double lb = 0;
@@ -426,17 +363,11 @@ int DAG::random_index() {
     return index;
 }
 
-void DAG::load_nodes(string node_file) {
-    ifstream fin(node_file);
-    if (!fin.good()) {
-        cerr << "input file not found" << endl;
-        exit(1);
-    }
+void DAG::load_nodes(const vector<double> &node_table) {
     int count = 0;
-    double x, sf;
-    while (fin >> x >> sf) {
-        Node *n = new Node(x/Ne, count);
-        if (sf > 0.5) {
+    for (size_t r = 0; r < node_table.size(); r += 2) {
+        Node *n = new Node(node_table[r]/Ne, count);
+        if (node_table[r + 1] > 0.5) {
             n->is_sample = true;
             num_leaf_nodes += 1;
         }
@@ -452,127 +383,18 @@ void DAG::load_nodes(string node_file) {
     }
 }
 
-// build CSR adjacency arrays
-void DAG::load_branches(string branch_file, string counts_file) {
-    ifstream fin(branch_file);
-    if (!fin.good()) {
-        cerr << "input file not found" << endl;
-        exit(1);
-    }
-    ifstream fcounts;
-    if (!counts_file.empty()) {
-        fcounts.open(counts_file);
-        if (!fcounts.good()) {
-            cerr << "input file not found" << endl;
-            exit(1);
-        }
-    }
-    double x;
-    double y;
-    double p;
-    double c;
-    double a;
-    double k;
-    Node *un;
-    Node *ln;
-    Branch *b;
-    map<pair<Node *, Node *>, double> branch_span = {};
-    map<pair<Node *, Node *>, double> branch_count = {};
-    while (fin >> x >> y >> p >> c) {
-        a = y - x;
-        k = 0;
-        if (!counts_file.empty()) fcounts >> k >> a;
-        if (p < 0) {
-            un = root;
-        } else {
-            un = nodes[int(p)];
-        }
-        ln = nodes[int(c)];
-        branch_span[{ln, un}] += a;
-        branch_count[{ln, un}] += k;
-    }
-    for (auto &x : branch_span) {
-        if (x.first.second != root) {
-            b = new Branch(x.first.first, x.first.second);
-            b->span = x.second;
-            b->mutation_count = branch_count[x.first];
-            branches.push_back(b);
-        }
-    }
-    sort(branches.begin(), branches.end(), compare_branch());
-    int n = (int)nodes.size();
-    parent_start.assign(n + 1, 0);
-    child_start.assign(n + 1, 0);
-    for (Branch *b : branches) {
-        if (b->upper_node != root) {
-            parent_start[b->lower_node->index + 1]++;
-            child_start[b->upper_node->index + 1]++;
-        }
-    }
-    for (int i = 1; i <= n; i++) {
-        parent_start[i] += parent_start[i-1];
-        child_start[i] += child_start[i-1];
-    }
-    parent_data.resize(parent_start.back());
-    child_data.resize(child_start.back());
-    vector<int> ppos = parent_start, cpos = child_start;
-    for (Branch *b : branches) {
-        if (b->upper_node != root) {
-            parent_data[ppos[b->lower_node->index]++] = b;
-            child_data[cpos[b->upper_node->index]++] = b;
-        }
-    }
-    int pe = parent_start.back();
-    parent_upper_idx.resize(pe);
-    parent_span.resize(pe);
-    for (int i = 0; i < n; i++) {
-        for (int k = parent_start[i]; k < parent_start[i+1]; k++) {
-            parent_upper_idx[k] = parent_data[k]->upper_node->index;
-            parent_span[k]      = parent_data[k]->span;
-        }
-    }
-    int ce = child_start.back();
-    child_lower_idx.resize(ce);
-    child_span.resize(ce);
-    for (int i = 0; i < n; i++) {
-        for (int k = child_start[i]; k < child_start[i+1]; k++) {
-            child_lower_idx[k] = child_data[k]->lower_node->index;
-            child_span[k]      = child_data[k]->span;
-        }
-    }
-}
-
-void DAG::load_branches(string branch_file, Mutation_map &mm, string counts_file) {
-    ifstream fin(branch_file);
-    if (!fin.good()) {
-        cerr << "input file not found" << endl;
-        exit(1);
-    }
-    ifstream fcounts;
-    if (!counts_file.empty()) {
-        fcounts.open(counts_file);
-        if (!fcounts.good()) {
-            cerr << "input file not found" << endl;
-            exit(1);
-        }
-    }
-    double x;
-    double y;
-    double p;
-    double c;
-    double a;
-    double k;
-    double m;
+void DAG::load_branches(const vector<double> &branch_table, const vector<double> &counts_table, Mutation_map *mm) {
+    bool with_counts = !counts_table.empty();
     Node *un;
     Node *ln;
     Branch *b;
     map<pair<Node *, Node *>, double> branch_span = {};
     map<pair<Node *, Node *>, double> branch_count = {};
     map<pair<Node *, Node *>, double> branch_rates = {};
-    while (fin >> x >> y >> p >> c) {
-        a = y - x;
-        k = 0;
-        if (!counts_file.empty()) fcounts >> k >> a;
+    for (size_t r = 0; r < branch_table.size()/4; r++) {
+        double x = branch_table[4*r], y = branch_table[4*r + 1], p = branch_table[4*r + 2], c = branch_table[4*r + 3];
+        double a = with_counts ? counts_table[2*r + 1] : y - x;
+        double k = with_counts ? counts_table[2*r] : 0;
         if (p < 0) {
             un = root;
         } else {
@@ -581,16 +403,18 @@ void DAG::load_branches(string branch_file, Mutation_map &mm, string counts_file
         ln = nodes[int(c)];
         branch_span[{ln, un}] += a;
         branch_count[{ln, un}] += k;
-        m = mm.mutation_rate(x, y)*Ne;
-        if (!counts_file.empty()) m *= a/(y - x);
-        branch_rates[{ln, un}] += m;
+        if (mm) {
+            double m = mm->mutation_rate(x, y)*Ne;
+            if (with_counts) m *= a/(y - x);
+            branch_rates[{ln, un}] += m;
+        }
     }
     for (auto &x : branch_span) {
         if (x.first.second != root) {
             b = new Branch(x.first.first, x.first.second);
             b->span = x.second;
             b->mutation_count = branch_count[x.first];
-            b->mutation_rate = branch_rates[{b->lower_node, b->upper_node}];
+            if (mm) b->mutation_rate = branch_rates[x.first];
             branches.push_back(b);
         }
     }
@@ -675,20 +499,17 @@ double DAG::median(std::vector<double>& vec) {
     return temp[size/2];
 }
 
-void DAG::load_windows(string branch_file, string counts_file, string mut_file, Mutation_map *mm) {
+void DAG::load_windows(const vector<double> &branch_table, const vector<double> &counts_table,
+                       const vector<double> &mut_table, Mutation_map *mm) {
     int n = (int)nodes.size();
-    bool with_counts = !counts_file.empty();
-    ifstream fin(branch_file), fcounts, fmut(mut_file);
-    if (with_counts) fcounts.open(counts_file);
+    bool with_counts = !counts_table.empty();
     struct Row { double x, y; int p, c; double k, a; };
     vector<Row> rows;
-    double x, y, p, c, k, a, L = 0;
-    while (fin >> x >> y >> p >> c) {
-        k = 0;
-        a = y - x;
-        if (with_counts) fcounts >> k >> a;
+    double L = 0;
+    for (size_t r = 0; r < branch_table.size()/4; r++) {
+        double x = branch_table[4*r], y = branch_table[4*r + 1], p = branch_table[4*r + 2], c = branch_table[4*r + 3];
         if (p < 0) continue;
-        rows.push_back({x, y, (int)p, (int)c, k, a});
+        rows.push_back({x, y, (int)p, (int)c, with_counts ? counts_table[2*r] : 0, with_counts ? counts_table[2*r + 1] : y - x});
         L = max(L, y);
     }
     num_windows = (int)ceil(L/window);
@@ -723,19 +544,14 @@ void DAG::load_windows(string branch_file, string counts_file, string mut_file, 
             if (with_counts) piece_count[i] += r.k*share;
         }
     }
-    double pos, n1, n2, s;
-    long long used = 0, outside = 0;
-    while (fmut >> pos >> n1 >> n2 >> s) {
+    for (size_t r = 0; r < mut_table.size(); r += 4) {
+        double pos = mut_table[r], n1 = mut_table[r + 1], n2 = mut_table[r + 2];
         if (n2 < 0) continue;
         long long key = ((long long)n1*n + (long long)n2)*num_windows + (long long)floor(pos/window);
         auto it = index.find(key);
-        if (it == index.end()) {
-            outside++;
-            continue;
-        }
+        if (it == index.end()) continue;
         piece_mut[it->second]++;
         if (!with_counts) piece_count[it->second] += 1;
-        used++;
     }
     vector<vector<pair<int, double>>> weights(n);
     for (size_t i = 0; i < piece_lower.size(); i++) weights[piece_upper[i]].push_back({piece_window[i], piece_span[i]});
@@ -756,6 +572,5 @@ void DAG::load_windows(string branch_file, string counts_file, string mut_file, 
         }
         window_start[v + 1] = (int)window_index.size();
     }
-    cout << "Windows: " << num_windows << " of " << window << " bp, " << piece_lower.size() << " edge-window pieces, "
-         << used << " mutations (" << outside << " on edges outside the input)" << endl;
+    cout << "Windows: " << num_windows << " of " << window << " bp, " << piece_lower.size() << " edge-window pieces" << endl;
 }

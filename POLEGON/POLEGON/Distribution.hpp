@@ -30,8 +30,6 @@ public:
     void load_distribution(string filename);
     double propose(double lb, double ub);
 
-// private:
-
     double survival(double x);
     double inverse_survival(double q);
 

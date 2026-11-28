@@ -6,98 +6,58 @@
 import numpy as np
 import pandas as pd
 import argparse
-import itertools
 import os
 import sys
 import subprocess
 import tempfile
+import threading
 import tskit
 
 
 def tip_ages_to_ordered(tip_ages_file, ts):
 
-    rows = []
-    ncol = None
+    name_to_age = {}
     with open(tip_ages_file) as f:
         for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
             parts = line.split()
-            if ncol is None:
-                ncol = len(parts)
-            elif len(parts) != ncol:
-                raise ValueError(
-                    f"tip_ages line {lineno}: inconsistent column count "
-                    f"(first data line had {ncol}, this line has {len(parts)})."
-                )
-            rows.append((lineno, parts))
-
-    if ncol is None:
-        raise ValueError("tip_ages file contains no data lines.")
-    if ncol not in (1, 2):
-        raise ValueError(
-            f"tip_ages file has {ncol} columns; expected 1 (ages in VCF sample order) "
-            f"or 2 (name age)."
-        )
+            if not parts or parts[0].startswith('#'):
+                continue
+            if len(parts) != 2:
+                raise ValueError(f"tip_ages line {lineno}: expected 2 columns (name age).")
+            if parts[0] in name_to_age:
+                raise ValueError(f"tip_ages: duplicate name {parts[0]!r} (line {lineno}).")
+            try:
+                name_to_age[parts[0]] = float(parts[1])
+            except ValueError:
+                raise ValueError(f"tip_ages line {lineno}: age must be a number, got: {parts[1]!r}")
 
     samples = list(ts.samples())
     n = len(samples)
-
-    def _num(lineno, tok):
-        try:
-            return float(tok)
-        except ValueError:
-            raise ValueError(f"tip_ages line {lineno}: age must be a number, got: {tok!r}")
-
-    n_dip = n // 2
-
-    if ncol == 1:
-        ages = [_num(lineno, parts[0]) for lineno, parts in rows]
-        if n % 2 != 0 or len(ages) != n_dip:
-            raise ValueError(
-                f"tip_ages (single-column) expects one age per diploid sample "
-                f"({n_dip} rows for {n} haplotypes), in VCF sample order; got {len(ages)}."
-            )
-        return [age for age in ages for _ in (0, 1)]
-
-    seen = set()
-    name_to_age = {}
-    for lineno, parts in rows:
-        name = parts[0]
-        if name in seen:
-            raise ValueError(f"tip_ages: duplicate name {name!r} (line {lineno}).")
-        seen.add(name)
-        name_to_age[name] = _num(lineno, parts[1])
-    file_names = set(name_to_age)
+    if n % 2 != 0 or len(name_to_age) != n // 2:
+        raise ValueError(
+            f"tip_ages has {len(name_to_age)} rows; expected {n // 2} (one per diploid sample)."
+        )
 
     def _label(meta):
         return meta.decode().strip() if isinstance(meta, (bytes, bytearray)) else str(meta).strip()
 
-    if n % 2 != 0 or len(name_to_age) != n_dip:
-        raise ValueError(
-            f"tip_ages (two-column) has {len(name_to_age)} rows; expected {n_dip} "
-            f"(one per diploid sample)."
-        )
-    level = "per-diploid"
     labels = [
         _label(ts.individual(ts.node(s).individual).metadata)
         if ts.node(s).individual != tskit.NULL else ""
         for s in samples
     ]
-
     missing_label = next((s for s, lab in zip(samples, labels) if not lab), None)
     if missing_label is not None:
         raise ValueError(
-            f"tip_ages {level} matching needs tip labels, but node {missing_label} carries "
-            f"none. Use the single-column format, or attach labels to the tree sequence."
+            f"tip_ages matching needs tip labels, but node {missing_label} carries none. "
+            f"Attach labels to the tree sequence."
         )
-    label_set = set(labels)
+    file_names, label_set = set(name_to_age), set(labels)
     if file_names != label_set:
         no_row = sorted(label_set - file_names)[:5]
         no_tip = sorted(file_names - label_set)[:5]
         raise ValueError(
-            f"tip_ages {level} labels do not match the tree sequence. Tree sequence labels with no row: "
+            f"tip_ages labels do not match the tree sequence. Tree sequence labels with no row: "
             f"{no_row or 'none'}; rows matching no tip: {no_tip or 'none'}."
         )
     return [name_to_age[lab] for lab in labels]
@@ -213,7 +173,7 @@ def empty_stretches(ts, informed):
         stretches = merge_intervals(stretches + new)
 
 
-def write_arg(ts, node_file, edge_file, counts_file=None, counts=None, keep=None):
+def arg_tables(ts, counts=None, keep=None):
     if keep is None:
         keep = np.ones(ts.num_edges, bool)
     node_time     = ts.tables.nodes.time
@@ -224,16 +184,16 @@ def write_arg(ts, node_file, edge_file, counts_file=None, counts=None, keep=None
     branch_table  = np.array([branch_left, branch_right, branch_parent, branch_child]).T[keep]
     root_branch_table = write_root_branches(ts)
     branch_table      = np.vstack([branch_table, root_branch_table])
-    is_sample  = ((ts.tables.nodes.flags & tskit.NODE_IS_SAMPLE) != 0).astype(int)
+    is_sample  = ((ts.tables.nodes.flags & tskit.NODE_IS_SAMPLE) != 0).astype(float)
     node_table = np.column_stack([node_time, is_sample])
-    np.savetxt(node_file, node_table, fmt=['%.17e', '%d'])
-    np.savetxt(edge_file, branch_table)
-    if counts_file is not None:
+    counts_table = np.empty((0, 2))
+    if counts is not None:
         root_counts = np.column_stack([np.zeros(len(root_branch_table)),
                                        root_branch_table[:, 1] - root_branch_table[:, 0]])
-        np.savetxt(counts_file, np.vstack([counts[keep], root_counts]))
+        counts_table = np.vstack([counts[keep], root_counts])
+    return [node_table, branch_table, counts_table]
 
-def write_muts(ts, mut_file):
+def mut_table(ts):
     edges = ts.tables.edges
     child, left, right, parent = edges.child, edges.left, edges.right, edges.parent
     lower_nodes = ts.tables.mutations.node
@@ -245,13 +205,12 @@ def write_muts(ts, mut_file):
     record = order[np.clip(j, 0, None)]
     on_edge = ((j >= 0) & (child[record] == lower_nodes)
                & (left[record] <= positions) & (right[record] > positions))
-    mut_table = np.column_stack([positions[on_edge], lower_nodes[on_edge],
-                                 parent[record[on_edge]], np.ones(on_edge.sum())])
-    np.savetxt(mut_file, mut_table)
+    return np.column_stack([positions[on_edge], lower_nodes[on_edge],
+                            parent[record[on_edge]], np.ones(on_edge.sum())])
 
-def read_mts(input_ts, node_file, stretches=()):
+def read_mts(input_ts, node_times, stretches=()):
     tables = input_ts.dump_tables()
-    tables.nodes.time = np.loadtxt(node_file)
+    tables.nodes.time = node_times
     tables.mutations.time = np.full(tables.mutations.num_rows, tskit.UNKNOWN_TIME)
     if stretches:
         e = tables.edges
@@ -291,39 +250,35 @@ def read_mts(input_ts, node_file, stretches=()):
     return tables.tree_sequence()
 
 
-def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_source=None, stretches=()):
-    print("Run POLEGON command: " + ' '.join(polegon_command))
-    result = subprocess.run(polegon_command)
-    if result.returncode != 0:
+def _run_polegon_binary(polegon_command, tables, label_source, stretches):
+    print("Run POLEGON command: " + ' '.join(polegon_command), flush=True)
+    arrays = [np.ascontiguousarray(t, np.float64).ravel() for t in tables]
+    data = b''.join([np.array([a.size for a in arrays], np.int64).tobytes()] + [a.tobytes() for a in arrays])
+    r, w = os.pipe()
+    p = subprocess.Popen(polegon_command + ["-mean_fd", str(w)], stdin=subprocess.PIPE, pass_fds=(w,))
+    os.close(w)
+    with os.fdopen(r, 'rb') as f:
+        mean = []
+        reader = threading.Thread(target=lambda: mean.append(f.read()))
+        reader.start()
+        p.communicate(data)
+        reader.join()
+    if p.returncode != 0:
         print("POLEGON failed")
-        return
+        return None
     print("POLEGON executed successfully")
-    new_node_file = f"{work_prefix}_posterior_mean_nodes.txt"
-    if not os.path.exists(new_node_file):
-        print(f"No posterior-mean node times produced "
-              f"(skipping {output_prefix}.trees). "
-              f"This is expected with -scaling_rep 0 or -no_mean.")
-        return
-    new_ts = read_mts(label_source, new_node_file, stretches)
-    new_ts.dump(output_prefix + ".trees")
+    return read_mts(label_source, np.frombuffer(mean[0], np.float64), stretches)
 
 
 def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bin,
-                          input_file,
-                          output_prefix, tip_ages_file, gen_time, seed, cores, no_mean, memory_safe, Ne=None, extra=()):
-    import tempfile
-    work_prefix = output_prefix
-    out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
-    os.makedirs(out_dir, exist_ok=True)
-    old_ts = tskit.load(input_file)
+                          old_ts,
+                          output_prefix, tip_ages_file, gen_time, seed, cores, Ne=None, extra=()):
     counts = has_counts(old_ts)
     stretches, keep, table = [], None, None
     if counts:
         table = read_counts(old_ts)
         stretches, keep = empty_stretches(old_ts, table[:, 1])
-    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
-              f"{work_prefix}_counts.txt" if counts else None, table, keep)
-    write_muts(old_ts, f"{work_prefix}_muts.txt")
+    tables = arg_tables(old_ts, table, keep) + [mut_table(old_ts)]
     if tip_ages_file is not None:
         ages_ordered = tip_ages_to_ordered(tip_ages_file, old_ts)
     else:
@@ -345,45 +300,25 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
         "-thin",        f"{thin}",
         "-scaling_rep", f"{scaling_rep}",
         "-scaling_bin", f"{scaling_bin}",
-        "-input",       f"{work_prefix}",
         "-output",      f"{output_prefix}",
         "-seed",        f"{seed}",
         "-cores",       f"{cores}",
     ]
-    if counts:
-        polegon_command += ["-counts"]
-    if no_mean:
-        polegon_command += ["-no_mean"]
-    if memory_safe:
-        polegon_command += ["-memory_safe"]
-    tmp_tip_ages = None
     if ages_ordered is not None:
-        fd, tmp_tip_ages = tempfile.mkstemp(suffix="_tip_ages.txt")
-        with os.fdopen(fd, 'w') as f:
-            for age in ages_ordered:
-                f.write(f"{age}\n")
-        polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command + list(extra), work_prefix, output_prefix, old_ts, stretches)
-    if tmp_tip_ages and os.path.exists(tmp_tip_ages):
-        os.remove(tmp_tip_ages)
+        polegon_command += ["-g", f"{gen_time}"]
+    tables.append(np.array(ages_ordered or []))
+    return _run_polegon_binary(polegon_command + list(extra), tables, old_ts, stretches)
 
 
 def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, scaling_bin,
-                         input_file, output_prefix, tip_ages_file,
-                         gen_time, seed, cores, no_mean, memory_safe, Ne=None, extra=()):
-    import tempfile
-    work_prefix = output_prefix
-    out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
-    os.makedirs(out_dir, exist_ok=True)
-    old_ts = tskit.load(input_file)
+                         old_ts, output_prefix, tip_ages_file,
+                         gen_time, seed, cores, Ne=None, extra=()):
     counts = has_counts(old_ts)
     stretches, keep, table = [], None, None
     if counts:
         table = read_counts(old_ts)
         stretches, keep = empty_stretches(old_ts, table[:, 1])
-    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
-              f"{work_prefix}_counts.txt" if counts else None, table, keep)
-    write_muts(old_ts, f"{work_prefix}_muts.txt")
+    tables = arg_tables(old_ts, table, keep) + [mut_table(old_ts)]
     m  = average_mutation_rate(mutation_map)
     if tip_ages_file is not None:
         ages_ordered = tip_ages_to_ordered(tip_ages_file, old_ts)
@@ -406,27 +341,14 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
         "-thin",         f"{thin}",
         "-scaling_rep",  f"{scaling_rep}",
         "-scaling_bin",  f"{scaling_bin}",
-        "-input",        f"{work_prefix}",
         "-output",       f"{output_prefix}",
         "-seed",         f"{seed}",
         "-cores",        f"{cores}",
     ]
-    if counts:
-        polegon_command += ["-counts"]
-    if no_mean:
-        polegon_command += ["-no_mean"]
-    if memory_safe:
-        polegon_command += ["-memory_safe"]
-    tmp_tip_ages = None
     if ages_ordered is not None:
-        fd, tmp_tip_ages = tempfile.mkstemp(suffix="_tip_ages.txt")
-        with os.fdopen(fd, 'w') as f:
-            for age in ages_ordered:
-                f.write(f"{age}\n")
-        polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command + list(extra), work_prefix, output_prefix, old_ts, stretches)
-    if tmp_tip_ages and os.path.exists(tmp_tip_ages):
-        os.remove(tmp_tip_ages)
+        polegon_command += ["-g", f"{gen_time}"]
+    tables.append(np.array(ages_ordered or []))
+    return _run_polegon_binary(polegon_command + list(extra), tables, old_ts, stretches)
 
 
 def read_blocks(blocks_file, length):
@@ -468,7 +390,7 @@ def cut(ts, left, right):
 
 
 def stitch(outputs, n):
-    parts = [tskit.load(o).dump_tables() for o in outputs]
+    parts = [o.dump_tables() for o in outputs]
     base = parts[0].copy()
     base.edges.clear()
     base.mutations.clear()
@@ -495,37 +417,13 @@ def stitch(outputs, n):
     return base.tree_sequence()
 
 
-def merge(prefixes, sizes, output, n):
-    def present(suffix):
-        paths = [p + suffix for p in prefixes]
-        return paths if all(map(os.path.exists, paths)) else None
-    for suffix in ("_nodes.txt", "_posterior_mean_nodes.txt"):
-        paths = present(suffix)
-        if paths:
-            with open(output + suffix, 'w') as out:
-                for k, path in enumerate(paths):
-                    with open(path) as f:
-                        out.writelines(itertools.islice(f, 0 if k == 0 else n, None))
-    for suffix in ("_node_samples.txt", "_unrescaled_node_samples.txt"):
-        paths = present(suffix)
-        if paths:
-            files = [open(path) for path in paths]
-            with open(output + suffix, 'w') as out:
-                for rows in zip(*files):
-                    out.write(rows[0][:-1] + ''.join(r.split(' ', n)[n][:-1] for r in rows[1:]) + '\n')
-            for f in files:
-                f.close()
-    offsets = np.cumsum([0] + [k - n for k in sizes[:-1]])
-    for suffix, cols in (("_branches.txt", [2, 3]), ("_muts.txt", [1, 2]), ("_counts.txt", [])):
-        paths = present(suffix)
-        if paths:
-            width = 2 if cols == [] else 4
-            tables = []
-            for path, off in zip(paths, offsets):
-                a = np.loadtxt(path, ndmin=2) if os.path.getsize(path) else np.empty((0, width))
-                a[:, cols] = np.where(a[:, cols] >= n, a[:, cols] + off, a[:, cols])
-                tables.append(a)
-            np.savetxt(output + suffix, np.vstack(tables))
+def merge(prefixes, output, n):
+    files = [open(p + "_node_samples.txt") for p in prefixes]
+    with open(output + "_node_samples.txt", 'w') as out:
+        for rows in zip(*files):
+            out.write(rows[0][:-1] + ''.join(r.split(' ', n)[n][:-1] for r in rows[1:]) + '\n')
+    for f in files:
+        f.close()
 
 
 def whole_input_Ne(ts, m, mutation_map, tip_ages_file, gen_time):
@@ -573,10 +471,6 @@ def main():
                         help='Random seed (default: 42).')
     parser.add_argument('-cores', type=int, required=False, default=1,
                         help='Number of CPU cores for parallel MCMC (default: 1).')
-    parser.add_argument('-no_mean', action='store_true',
-                        help='Skip computing and writing the posterior mean.')
-    parser.add_argument('-memory_safe', action='store_true',
-                        help='Stream unrescaled samples to disk during MCMC and rescale in batches. Uses O(cores x nodes) memory instead of O(samples x nodes).')
     parser.add_argument('-blocks', type=str, required=False, default='auto',
                         help='auto, off, a block length in Mb, or a file of blocks with one "left right" per line (default: auto).')
     parser.add_argument('-folds', type=int, required=False, default=5,
@@ -593,33 +487,35 @@ def main():
     if args.tip_ages is not None and args.g is None:
         parser.error("-g is required when -tip_ages is provided.")
 
-    def run(input_file, output_prefix, seed, Ne=None, extra=()):
+    def run(ts, output_prefix, seed, Ne=None, extra=()):
+        os.makedirs(os.path.dirname(os.path.abspath(output_prefix)), exist_ok=True)
         if args.m_map is not None:
-            polegon_map_workflow(
+            return polegon_map_workflow(
                 args.m_map, args.burn_in, args.n_samples, args.thin,
                 args.scaling_rep, args.scaling_bin,
-                input_file, output_prefix,
-                args.tip_ages, args.g, seed, args.cores, args.no_mean, args.memory_safe, Ne, extra
+                ts, output_prefix,
+                args.tip_ages, args.g, seed, args.cores, Ne, extra
             )
-        else:
-            polegon_rate_workflow(
-                args.m, args.burn_in, args.n_samples, args.thin,
-                args.scaling_rep, args.scaling_bin,
-                input_file, output_prefix,
-                args.tip_ages, args.g, seed, args.cores, args.no_mean, args.memory_safe, Ne, extra
-            )
+        return polegon_rate_workflow(
+            args.m, args.burn_in, args.n_samples, args.thin,
+            args.scaling_rep, args.scaling_bin,
+            ts, output_prefix,
+            args.tip_ages, args.g, seed, args.cores, Ne, extra
+        )
 
-    if args.blocks == "off":
-        run(args.input, args.output, args.seed)
-        return
-    if args.blocks == "auto":
-        if args.folds < 2:
-            parser.error("-folds must be at least 2.")
-        if tskit.load(args.input).num_mutations == 0:
-            sys.exit("Error: -blocks auto needs the mutations of the input; use -blocks off, a block length or a block file.")
-        run(args.input, args.output, args.seed, extra=["-blocks_auto", "-folds", str(args.folds)])
-        return
     ts = tskit.load(args.input)
+    if ts.num_mutations == 0:
+        sys.exit("Error: the input has no mutations.")
+    if args.blocks in ("off", "auto"):
+        extra = ()
+        if args.blocks == "auto":
+            if args.folds < 2:
+                parser.error("-folds must be at least 2.")
+            extra = ["-blocks_auto", "-folds", str(args.folds)]
+        new_ts = run(ts, args.output, args.seed, extra=extra)
+        if new_ts is not None:
+            new_ts.dump(args.output + ".trees")
+        return
     length = ts.sequence_length
     try:
         step = float(args.blocks) * 1e6
@@ -631,7 +527,7 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(args.output))
     os.makedirs(out_dir, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
-        prefixes, sizes = [], []
+        prefixes, outputs = [], []
         for b, (left, right) in enumerate(blocks):
             part = cut(ts, left, right)
             if part.edges.num_rows == 0:
@@ -641,13 +537,11 @@ def main():
                         reorder_populations=False, remove_unreferenced=False)
             part.sort()
             prefix = os.path.join(tmp, f"block{b}")
-            part.tree_sequence().dump(prefix + "_input.trees")
-            run(prefix + "_input.trees", prefix, args.seed + b, Ne)
+            outputs.append(run(part.tree_sequence(), prefix, args.seed + b, Ne))
             prefixes.append(prefix)
-            sizes.append(part.nodes.num_rows)
-        merge(prefixes, sizes, args.output, len(samples))
-        if all(os.path.exists(p + ".trees") for p in prefixes):
-            stitch([p + ".trees" for p in prefixes], len(samples)).dump(args.output + ".trees")
+        merge(prefixes, args.output, len(samples))
+        if all(o is not None for o in outputs):
+            stitch(outputs, len(samples)).dump(args.output + ".trees")
 
 if __name__ == "__main__":
     main()

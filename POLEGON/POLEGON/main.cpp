@@ -9,10 +9,10 @@
 #include <iostream>
 #include <charconv>
 #include <cstdio>
+#include <cstdint>
 #include <omp.h>
 #include "DAG.hpp"
 #include "Distribution.hpp"
-#include <numeric>
 #include "Scaler.hpp"
 #include "Mutation_map.hpp"
 #include "random_utils.hpp"
@@ -25,30 +25,51 @@ static void append_double(string &out, double v, char separator) {
     out.push_back(separator);
 }
 
-static void flush_if_large(ofstream &file, string &out) {
-    if (out.size() >= (1 << 21)) {
-        file.write(out.data(), out.size());
-        out.clear();
+static void append_row(string &out, const vector<double> &times, const DAG &dag, double Ne, double g) {
+    for (int j = 0; j < (int)times.size(); j++)
+        append_double(out, dag.output_time(j, (times[j] + dag.time_origin) * Ne * g), ' ');
+    out.push_back('\n');
+}
+
+static void write_samples(const string &file_name, const vector<vector<double>> &samples, const DAG &dag,
+                          double Ne, double g) {
+    ofstream file(file_name);
+    vector<string> rows(dag.num_cores);
+    for (size_t first = 0; first < samples.size(); first += rows.size()) {
+        int count = (int)min(rows.size(), samples.size() - first);
+        #pragma omp parallel for schedule(dynamic,1) num_threads(count)
+        for (int s = 0; s < count; s++) {
+            rows[s].clear();
+            append_row(rows[s], samples[first + s], dag, Ne, g);
+        }
+        for (int s = 0; s < count; s++)
+            file.write(rows[s].data(), rows[s].size());
     }
 }
 
+static void write_mean(int fd, const vector<double> &sums, int count, const DAG &dag) {
+    vector<double> mean(sums.size());
+    for (size_t j = 0; j < sums.size(); j++)
+        mean[j] = dag.output_time((int)j, sums[j] / count);
+    FILE *f = fdopen(fd, "wb");
+    fwrite(mean.data(), sizeof(double), mean.size(), f);
+    fclose(f);
+}
+
 int main(int argc, const char * argv[]) {
-    double m = -1;              // mutation rate per generation per bp
-    double g = -1;              // generation time in years; -1 = not set (defaults to 1 if unused)
-    int num_samples = -1;       // number of posterior MCMC samples
-    int burn_in = -1;           // number of burn-in samples
-    int spacing = -1;           // thinning interval
-    int scaling_rep = 5;        // number of ARG rescaling rounds
-    int scaling_bin = 100;      // number of time bins used by the Scaler
+    double m = -1;
+    double g = -1;
+    int num_samples = -1;
+    int burn_in = -1;
+    int spacing = -1;
+    int scaling_rep = 5;
+    int scaling_bin = 100;
     int num_cores = 1;
-    string input_prefix = "", output_prefix = "";
-    int seed = 42;              // random seed
-    double Ne = 0;              // effective population size
-    string map_file = "";       // path to mutation map
-    string tip_ages_file = "";  // path to sample ages
-    bool posterior_mean = true;   // whether to compute and write the posterior mean
-    bool memory_safe = false;     // stream unrescaled samples to disk, rescale in batches
-    bool counts = false;
+    string output_prefix = "";
+    int seed = 42;
+    double Ne = 0;
+    string map_file = "";
+    int mean_fd = -1;
     bool blocks_auto = false;
     string blocks_file = "";
     int folds = 5;
@@ -69,10 +90,7 @@ int main(int argc, const char * argv[]) {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -m_map flag cannot be empty. " << endl; exit(1);
             }
-            try { map_file = argv[++i]; }
-            catch (const invalid_argument&) {
-                cerr << "Error: -m_map flag expects a string. " << endl; exit(1);
-            }
+            map_file = argv[++i];
         }
         else if (arg == "-Ne") {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
@@ -119,20 +137,14 @@ int main(int argc, const char * argv[]) {
                 cerr << "Error: -scaling_bin flag expects a number. " << endl; exit(1);
             }
         }
-        else if (arg == "-input") {
-            if (i + 1 > argc || argv[i+1][0] == '-') {
-                cerr << "Error: -input flag cannot be empty. " << endl; exit(1);
-            }
-            input_prefix = argv[++i];
-        }
         else if (arg == "-output") {
-            if (i + 1 > argc || argv[i+1][0] == '-') {
+            if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -output flag cannot be empty. " << endl; exit(1);
             }
             output_prefix = argv[++i];
         }
         else if (arg == "-thin") {
-            if (i + 1 > argc || argv[i+1][0] == '-') {
+            if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -thinning flag cannot be empty. " << endl; exit(1);
             }
             try { spacing = stoi(argv[++i]); }
@@ -149,14 +161,8 @@ int main(int argc, const char * argv[]) {
                 cerr << "Error: -seed flag expects a number. " << endl; exit(1);
             }
         }
-        else if (arg == "-no_mean") {
-            posterior_mean = false;
-        }
-        else if (arg == "-memory_safe") {
-            memory_safe = true;
-        }
-        else if (arg == "-counts") {
-            counts = true;
+        else if (arg == "-mean_fd") {
+            mean_fd = stoi(argv[++i]);
         }
         else if (arg == "-blocks_auto") {
             blocks_auto = true;
@@ -188,12 +194,6 @@ int main(int argc, const char * argv[]) {
                 cerr << "Error: -window flag expects a number. " << endl; exit(1);
             }
         }
-        else if (arg == "-tip_ages") {
-            if (i + 1 >= argc || argv[i+1][0] == '-') {
-                cerr << "Error: -tip_ages flag cannot be empty. " << endl; exit(1);
-            }
-            tip_ages_file = argv[++i];
-        }
         else if (arg == "-g") {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -g flag cannot be empty. " << endl; exit(1);
@@ -217,44 +217,40 @@ int main(int argc, const char * argv[]) {
         }
     }
 
-    if (!tip_ages_file.empty() && g == -1) {
-        cerr << "Error: -g (generation time in years) must be provided when using -tip_ages." << endl;
-        exit(1);
-    }
     if (g != -1 && g <= 0) {
         cerr << "Error: -g must be positive." << endl;
         exit(1);
     }
     if (g == -1) g = 1;
 
+    int64_t sizes[5];
+    cin.read(reinterpret_cast<char *>(sizes), sizeof sizes);
+    vector<vector<double>> tables(5);
+    for (int k = 0; k < 5; k++) {
+        tables[k].resize(sizes[k]);
+        cin.read(reinterpret_cast<char *>(tables[k].data()), sizes[k]*sizeof(double));
+    }
+    const vector<double> &node_table = tables[0], &branch_table = tables[1], &counts_table = tables[2],
+                         &mut_table = tables[3], &tip_ages = tables[4];
+
     DAG dag = DAG(Ne);
     dag.num_cores = num_cores;
-    string node_file   = input_prefix + "_nodes.txt";
-    string branch_file = input_prefix + "_branches.txt";
-    string mut_file    = input_prefix + "_muts.txt";
-    string counts_file = counts ? input_prefix + "_counts.txt" : "";
     Mutation_map mm = Mutation_map();
 
     if (map_file.empty()) {
-        // Constant mutation rate: load topology and set uniform branch mutation rates
-        dag.load_dag(node_file, branch_file, counts_file);
+        dag.load_dag(node_table, branch_table, counts_table, nullptr);
         dag.compute_mutation_rates(m);
     } else {
-        // Spatially varying mutation rate: load mutation map, then load ARG with per-branch rates
         mm.load_map(map_file);
-        dag.load_dag(node_file, branch_file, mm, counts_file);
+        dag.load_dag(node_table, branch_table, counts_table, &mm);
         m = mm.mean_rate(); // Use the genome-wide mean rate for Scaler calibration
     }
 
-    // For heterochronous data, shift the time origin to the youngest tip, set each tip's
-    // age from the supplied calendar ages, and repair any internal node whose
-    // initialisation falls below its oldest child via a single DAG up-pass
-    if (!tip_ages_file.empty()) {
-        dag.apply_tip_ages(tip_ages_file, g);
+    if (!tip_ages.empty()) {
+        dag.apply_tip_ages(tip_ages, g);
     }
 
-    // Map observed mutations from the mutations file
-    if (!counts) dag.map_mutations(mut_file);
+    if (counts_table.empty()) dag.map_mutations(mut_table);
 
     dag.compute_root_lambda();
     dag.compute_non_root_lambda();
@@ -262,7 +258,6 @@ int main(int argc, const char * argv[]) {
     dag.compute_coloring();
     init_random_streams(seed, dag.num_streams);
 
-    // Burn-in
     cout << "Burn-in Phase..." << endl;
     for (int i = 0; i < burn_in; i++) {
         dag.no_prior_MCMC();
@@ -278,101 +273,10 @@ int main(int argc, const char * argv[]) {
     if (regions) {
         base_scaler.folds = folds;
         dag.window = window;
-        dag.load_windows(branch_file, counts_file, mut_file, map_file.empty() ? nullptr : &mm);
-        if (blocks_auto && accumulate(dag.piece_mut.begin(), dag.piece_mut.end(), 0LL) == 0) {
-            cerr << "Error: -blocks_auto needs the mutations of the input." << endl;
-            exit(1);
-        }
+        dag.load_windows(branch_table, counts_table, mut_table, map_file.empty() ? nullptr : &mm);
         if (!blocks_file.empty()) base_scaler.load_fixed_regions(dag, blocks_file);
     }
 
-    // ── memory-safe path: stream unrescaled samples to disk, rescale in batches ──
-    if (memory_safe) {
-        string unrescaled_file = output_prefix + "_unrescaled_node_samples.txt";
-        string raw_file = scaling_rep == 0 ? unrescaled_file
-                                           : output_prefix + "_unrescaled_node_samples.tmp";
-        {
-            ofstream raw_out(raw_file);
-            string out;
-            out.reserve(1 << 22);
-            for (int i = 0; i < num_samples; i++) {
-                for (int j = 0; j < spacing; j++)
-                    dag.no_prior_MCMC();
-                int done = (i + 1) * spacing;
-                if (done % 100 == 0 || i + 1 == num_samples)
-                    cout << "MCMC Iterations: " << done << "/" << total_mcmc_iters << endl;
-                for (int j = 0; j < n_nodes; j++) {
-                    double t = scaling_rep == 0
-                             ? dag.output_time(j, (dag.nodes[j]->time + dag.time_origin) * Ne * g)
-                             : dag.nodes[j]->time;
-                    append_double(out, t, ' ');
-                }
-                out.push_back('\n');
-                flush_if_large(raw_out, out);
-            }
-            raw_out.write(out.data(), out.size());
-        }
-        if (scaling_rep == 0) return 0;
-
-        ofstream samples_file(output_prefix + "_node_samples.txt");
-        vector<double> sums;
-        if (posterior_mean) sums.assign(n_nodes, 0.0);
-        {
-            ifstream raw_in(raw_file);
-            ofstream unrescaled_out(unrescaled_file);
-            string raw_text, out;
-            vector<vector<double>> batch(dag.num_cores, vector<double>(n_nodes));
-            int done_count = 0;
-            while (done_count < num_samples) {
-                int actual = min(dag.num_cores, num_samples - done_count);
-                for (int s = 0; s < actual; s++) {
-                    for (int j = 0; j < n_nodes; j++) {
-                        raw_in >> batch[s][j];
-                        append_double(raw_text, dag.output_time(j, (batch[s][j] + dag.time_origin) * Ne * g), ' ');
-                    }
-                    raw_text.push_back('\n');
-                }
-                flush_if_large(unrescaled_out, raw_text);
-                #pragma omp parallel for schedule(dynamic,1) num_threads(actual)
-                for (int s = 0; s < actual; s++) {
-                    Scaler scaler = base_scaler;
-                    if (regions) {
-                        scaler.rescale_regions(dag, batch[s], Ne * m, scaling_rep,
-                                               (unsigned long long)seed*1000003ULL + done_count + s + 1);
-                        continue;
-                    }
-                    for (int k = 0; k < scaling_rep; k++)
-                        scaler.rescale(dag, batch[s], Ne * m);
-                }
-                for (int s = 0; s < actual; s++) {
-                    for (int j = 0; j < n_nodes; j++) {
-                        double t = dag.output_time(j, (batch[s][j] + dag.time_origin) * Ne * g);
-                        append_double(out, t, ' ');
-                        if (posterior_mean) sums[j] += t;
-                    }
-                    out.push_back('\n');
-                    done_count++;
-                    if (done_count % 10 == 0 || done_count == num_samples)
-                        cout << "ARG Rescaling: " << done_count << "/" << num_samples << endl;
-                }
-                flush_if_large(samples_file, out);
-            }
-            unrescaled_out.write(raw_text.data(), raw_text.size());
-            samples_file.write(out.data(), out.size());
-        }
-        samples_file.close();
-        std::remove(raw_file.c_str());
-        if (posterior_mean) {
-            ofstream fout(input_prefix + "_posterior_mean_nodes.txt");
-            string out;
-            for (int j = 0; j < n_nodes; j++)
-                append_double(out, dag.output_time(j, sums[j] / num_samples), '\n');
-            fout.write(out.data(), out.size());
-        }
-        return 0;
-    }
-
-    // ── default path: hold all samples in memory, rescale fully in parallel ──
     vector<vector<double>> all_raw(num_samples, vector<double>(n_nodes));
     for (int i = 0; i < num_samples; i++) {
         for (int j = 0; j < spacing; j++)
@@ -382,20 +286,6 @@ int main(int argc, const char * argv[]) {
             cout << "MCMC Iterations: " << done << "/" << total_mcmc_iters << endl;
         for (int j = 0; j < n_nodes; j++)
             all_raw[i][j] = dag.nodes[j]->time;
-    }
-
-    if (scaling_rep == 0) {
-        ofstream raw_out(output_prefix + "_unrescaled_node_samples.txt");
-        string out;
-        out.reserve(1 << 22);
-        for (int i = 0; i < num_samples; i++) {
-            for (int j = 0; j < n_nodes; j++)
-                append_double(out, dag.output_time(j, (all_raw[i][j] + dag.time_origin) * Ne * g), ' ');
-            out.push_back('\n');
-            flush_if_large(raw_out, out);
-        }
-        raw_out.write(out.data(), out.size());
-        return 0;
     }
 
     int done_count = 0;
@@ -417,34 +307,12 @@ int main(int argc, const char * argv[]) {
         }
     }
 
-    ofstream samples_file(output_prefix + "_node_samples.txt");
-    vector<double> sums;
-    if (posterior_mean) sums.assign(n_nodes, 0.0);
-    {
-        string out;
-        out.reserve(1 << 22);
-        for (int i = 0; i < num_samples; i++) {
-            for (int j = 0; j < n_nodes; j++) {
-                double t = dag.output_time(j, (all_raw[i][j] + dag.time_origin) * Ne * g);
-                append_double(out, t, ' ');
-                if (posterior_mean) sums[j] += t;
-            }
-            out.push_back('\n');
-            flush_if_large(samples_file, out);
-        }
-        samples_file.write(out.data(), out.size());
-    }
-    samples_file.close();
-    
-    if (posterior_mean) {
-        string new_node_file = input_prefix + "_posterior_mean_nodes.txt";
-        ofstream fout(new_node_file);
-        string out;
-        for (int j = 0; j < (int)dag.nodes.size(); j++)
-            append_double(out, dag.output_time(j, sums[j] / num_samples), '\n');
-        fout.write(out.data(), out.size());
-        fout.close();
-    }
-
+    write_samples(output_prefix + "_node_samples.txt", all_raw, dag, Ne, g);
+    vector<double> sums(n_nodes, 0.0);
+    #pragma omp parallel for num_threads(dag.num_cores)
+    for (int j = 0; j < n_nodes; j++)
+        for (int i = 0; i < num_samples; i++)
+            sums[j] += dag.output_time(j, (all_raw[i][j] + dag.time_origin) * Ne * g);
+    write_mean(mean_fd, sums, num_samples, dag);
     return 0;
 }

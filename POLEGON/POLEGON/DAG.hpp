@@ -72,22 +72,19 @@ public:
 
     DAG(double n);
 
-    void load_dag(string node_file, string branch_file, string counts_file = "");
-    void load_dag(string node_file, string branch_file, Mutation_map &mm, string counts_file = "");
-    void map_mutations(string mut_file);
-    void load_windows(string branch_file, string counts_file, string mut_file, Mutation_map *mm);
+    void load_dag(const vector<double> &node_table, const vector<double> &branch_table,
+                  const vector<double> &counts_table, Mutation_map *mm);
+    void map_mutations(const vector<double> &mut_table);
+    void load_windows(const vector<double> &branch_table, const vector<double> &counts_table,
+                      const vector<double> &mut_table, Mutation_map *mm);
     void compute_mutation_rates(double theta);
     void compute_root_lambda();
     void compute_non_root_lambda();
-    void apply_tip_ages(string tip_ages_file, double gen_time);
+    void apply_tip_ages(const vector<double> &tip_ages, double gen_time);
     void compute_internal_by_time();
     void compute_coloring();
     void no_prior_MCMC();
-    void posterior_average(string samples_file, string output_file);
-    void write_node_ages(string filename, double gen_time = 1);
     double output_time(int i, double converted) const;
-
-// private:
 
     double lower_bound(int i);  // max time among children of i
     double lower_bound(int i, const vector<double>& times) const;
@@ -99,9 +96,8 @@ public:
     void no_prior_propose(int i);
     void propose(int i, Distribution *d);
     int random_index();
-    void load_nodes(string node_file);
-    void load_branches(string branch_file, string counts_file = "");
-    void load_branches(string branch_file, Mutation_map &mm, string counts_file = "");
+    void load_nodes(const vector<double> &node_table);
+    void load_branches(const vector<double> &branch_table, const vector<double> &counts_table, Mutation_map *mm);
     Branch *search_branch(Node *n1, Node *n2);
     double random_non_root_time(int i, double t0, double lb, double ub);
     double random_root_time(int i, double lb);

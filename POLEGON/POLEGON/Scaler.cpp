@@ -45,7 +45,6 @@ void Scaler::compute_accumulated_arg_length(const vector<double> &times) {
             + rates[i-1]*(times[sorted_order[i]] - times[sorted_order[i-1]]);
 }
 
-// Partitions the time axis into num_bins equal-ARG-length windows
 void Scaler::compute_old_grid(const vector<double> &times) {
     int m = (int)sorted_order.size();
     old_grid.assign(num_bins + 1, 0.0);
@@ -149,8 +148,9 @@ double factor(double o, double e, double theta, double fk, double beta) {
 }
 
 Path merge_path(const vector<double> &O, const vector<double> &E, int G, int B, double theta,
-                const vector<double> *Ote, double rho, const vector<double> *fk, double beta) {
-    vector<vector<double>> so(G, vector<double>(B)), se(G, vector<double>(B)), st;
+                const vector<double> *Ote, const vector<double> *Ete, double scale, const vector<double> *fk,
+                double beta) {
+    vector<vector<double>> so(G, vector<double>(B)), se(G, vector<double>(B)), st, ste;
     for (int g = 0; g < G; g++)
         for (int b = 0; b < B; b++) {
             so[g][b] = O[g*B + b];
@@ -158,8 +158,12 @@ Path merge_path(const vector<double> &O, const vector<double> &E, int G, int B, 
         }
     if (Ote) {
         st.assign(G, vector<double>(B));
+        ste.assign(G, vector<double>(B));
         for (int g = 0; g < G; g++)
-            for (int b = 0; b < B; b++) st[g][b] = (*Ote)[g*B + b];
+            for (int b = 0; b < B; b++) {
+                st[g][b] = (*Ote)[g*B + b];
+                ste[g][b] = (*Ete)[g*B + b];
+            }
     }
     vector<double> lam(G);
     for (int g = 0; g < G; g++) lam[g] = loglik(so[g], se[g], theta);
@@ -183,7 +187,7 @@ Path merge_path(const vector<double> &O, const vector<double> &E, int G, int B, 
         for (int b = 0; b < B; b++) {
             double f = factor(so[i][b], se[i][b], theta, (*fk)[b], beta);
             if (st[i][b] > 0) s += st[i][b]*log(f > 0 ? f : 1);
-            s -= rho*theta*se[i][b]*f;
+            s -= scale*theta*ste[i][b]*f;
         }
         return s;
     };
@@ -220,7 +224,10 @@ Path merge_path(const vector<double> &O, const vector<double> &E, int G, int B, 
         path.merges.push_back({i, j});
         m--;
         if (Ote) {
-            for (int b = 0; b < B; b++) st[i][b] = st[i][b] + st[j][b];
+            for (int b = 0; b < B; b++) {
+                st[i][b] = st[i][b] + st[j][b];
+                ste[i][b] = ste[i][b] + ste[j][b];
+            }
             double fresh = test_ll(i);
             total += fresh - tl[i] - tl[j];
             tl[i] = fresh;
@@ -255,6 +262,16 @@ int fold_of(std::mt19937_64 &r, int folds) {
     return (int)((double)(r() >> 11)*0x1.0p-53*folds);
 }
 
+// edge-fold path for CV; rejected for now
+
+// int fold_of(unsigned long long key, int folds) {
+//     key += 0x9e3779b97f4a7c15ULL;
+//     key = (key ^ (key >> 30))*0xbf58476d1ce4e5b9ULL;
+//     key = (key ^ (key >> 27))*0x94d049bb133111ebULL;
+//     key ^= key >> 31;
+//     return (int)((double)(key >> 11)*0x1.0p-53*folds);
+// }
+
 }
 
 void Scaler::load_fixed_regions(const DAG &dag, string blocks_file) {
@@ -265,8 +282,8 @@ void Scaler::load_fixed_regions(const DAG &dag, string blocks_file) {
 }
 
 void Scaler::map_cells(const DAG &dag, const vector<double> &times, const vector<double> &w, bool rate,
-                       vector<double> &out) const {
-    int B = num_bins, G = dag.num_windows;
+                       vector<double> &out, const vector<int> *fold) const {
+    int B = num_bins, G = dag.num_windows * (fold ? folds : 1);
     const vector<double> &og = old_grid;
     out.assign((size_t)G*B, 0.0);
     vector<double> slope((size_t)G*(B + 1), 0.0);
@@ -279,7 +296,7 @@ void Scaler::map_cells(const DAG &dag, const vector<double> &times, const vector
         int y = (int)(upper_bound(og.begin(), og.end(), ub) - og.begin()) - 1;
         x = min(max(x, 0), B - 1);
         y = min(max(y, 0), B - 1);
-        size_t g = dag.piece_window[i];
+        size_t g = dag.piece_window[i] + (fold ? (size_t)(*fold)[i]*dag.num_windows : 0);
         double total = rate ? wi*(ub - lb) : wi;
         double p = rate ? wi : wi/(ub - lb);
         if (x == y) {
@@ -307,35 +324,64 @@ void Scaler::map_cells(const DAG &dag, const vector<double> &times, const vector
 vector<pair<int, int>> Scaler::choose_regions(const DAG &dag, const vector<double> &times, double theta,
                                               unsigned long long fold_seed) const {
     int B = num_bins, G = dag.num_windows;
-    size_t P = dag.piece_lower.size();
-    vector<double> E, Omut;
-    map_cells(dag, times, dag.piece_exposure, true, E);
-    vector<double> mutd(dag.piece_mut.begin(), dag.piece_mut.end());
-    map_cells(dag, times, mutd, false, Omut);
-    double rho = 1.0/folds;
-    vector<double> Etr(E.size()), total(G + 1, 0);
-    for (size_t i = 0; i < E.size(); i++) Etr[i] = (1 - rho)*E[i];
-    vector<double> Etr_b(B, 0);
-    for (int g = 0; g < G; g++)
-        for (int b = 0; b < B; b++) Etr_b[b] += Etr[(size_t)g*B + b];
-    for (int f = 0; f < folds; f++) {
-        vector<double> wf(P, 0), Of, Otr(Omut.size()), fk(B, 0);
-        std::mt19937_64 r(fold_seed);
-        for (size_t i = 0; i < P; i++)
-            for (int m = 0; m < dag.piece_mut[i]; m++)
-                if (fold_of(r, folds) == f) wf[i] += 1;
-        map_cells(dag, times, wf, false, Of);
-        for (size_t i = 0; i < Omut.size(); i++) Otr[i] = Omut[i] - Of[i];
+    size_t P = dag.piece_lower.size(), C = (size_t)G*B;
+    vector<double> O(C, 0), E(C, 0), total(G + 1, 0);
+    // int n = (int)dag.nodes.size();
+    // if (none_of(dag.piece_mut.begin(), dag.piece_mut.end(), [](int x) { return x > 0; })) {
+    //     vector<int> fold(P);
+    //     for (size_t i = 0; i < P; i++)
+    //         fold[i] = fold_of(fold_seed ^ ((unsigned long long)dag.piece_lower[i]*n + dag.piece_upper[i]), folds);
+    //     vector<double> Of, Ef;
+    //     map_cells(dag, times, dag.piece_count, false, Of, &fold);
+    //     map_cells(dag, times, dag.piece_exposure, true, Ef, &fold);
+    //     for (int f = 0; f < folds; f++) {
+    //         vector<double> Ote(Of.begin() + f*C, Of.begin() + (f + 1)*C), Ete(Ef.begin() + f*C, Ef.begin() + (f + 1)*C);
+    //         vector<double> Otr(C, 0), Etr(C, 0), fk(B, 0), eb(B, 0);
+    //         for (int h = 0; h < folds; h++) {
+    //             if (h == f) continue;
+    //             for (size_t c = 0; c < C; c++) {
+    //                 Otr[c] += Of[h*C + c];
+    //                 Etr[c] += Ef[h*C + c];
+    //             }
+    //         }
+    //         for (size_t c = 0; c < C; c++) {
+    //             O[c] += Ote[c];
+    //             E[c] += Ete[c];
+    //             fk[c % B] += Otr[c];
+    //             eb[c % B] += Etr[c];
+    //         }
+    //         for (int b = 0; b < B; b++) fk[b] /= theta*eb[b];
+    //         Path path = merge_path(Otr, Etr, G, B, theta, &Ote, &Ete, 1, &fk, beta);
+    //         for (int d = 1; d <= G; d++) total[d] += path.curve[d];
+    //     }
+    // } else {
+        map_cells(dag, times, dag.piece_exposure, true, E);
+        vector<double> mutd(dag.piece_mut.begin(), dag.piece_mut.end());
+        map_cells(dag, times, mutd, false, O);
+        double rho = 1.0/folds;
+        vector<double> Etr(C), Etr_b(B, 0);
+        for (size_t c = 0; c < C; c++) Etr[c] = (1 - rho)*E[c];
         for (int g = 0; g < G; g++)
-            for (int b = 0; b < B; b++) fk[b] += Otr[(size_t)g*B + b];
-        for (int b = 0; b < B; b++) fk[b] /= theta*Etr_b[b];
-        Path path = merge_path(Otr, Etr, G, B, theta, &Of, rho/(1 - rho), &fk, beta);
-        for (int d = 1; d <= G; d++) total[d] += path.curve[d];
-    }
+            for (int b = 0; b < B; b++) Etr_b[b] += Etr[(size_t)g*B + b];
+        for (int f = 0; f < folds; f++) {
+            vector<double> wf(P, 0), Of, Otr(C), fk(B, 0);
+            std::mt19937_64 r(fold_seed);
+            for (size_t i = 0; i < P; i++)
+                for (int m = 0; m < dag.piece_mut[i]; m++)
+                    if (fold_of(r, folds) == f) wf[i] += 1;
+            map_cells(dag, times, wf, false, Of);
+            for (size_t c = 0; c < C; c++) Otr[c] = O[c] - Of[c];
+            for (int g = 0; g < G; g++)
+                for (int b = 0; b < B; b++) fk[b] += Otr[(size_t)g*B + b];
+            for (int b = 0; b < B; b++) fk[b] /= theta*Etr_b[b];
+            Path path = merge_path(Otr, Etr, G, B, theta, &Of, &Etr, rho/(1 - rho), &fk, beta);
+            for (int d = 1; d <= G; d++) total[d] += path.curve[d];
+        }
+    // }
     int best = G;
     for (int d = G - 1; d >= 1; d--)
         if (total[d] > total[best]) best = d;
-    Path full = merge_path(Omut, E, G, B, theta, nullptr, 0, nullptr, beta);
+    Path full = merge_path(O, E, G, B, theta, nullptr, nullptr, 1, nullptr, beta);
     return partition(full.merges, G, best);
 }
 
