@@ -47,6 +47,7 @@ int main(int argc, const char * argv[]) {
     string tip_ages_file = "";  // path to sample ages
     bool posterior_mean = true;   // whether to compute and write the posterior mean
     bool memory_safe = false;     // stream unrescaled samples to disk, rescale in batches
+    bool counts = false;
 
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
@@ -149,6 +150,9 @@ int main(int argc, const char * argv[]) {
         else if (arg == "-memory_safe") {
             memory_safe = true;
         }
+        else if (arg == "-counts") {
+            counts = true;
+        }
         else if (arg == "-tip_ages") {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -tip_ages flag cannot be empty. " << endl; exit(1);
@@ -193,16 +197,17 @@ int main(int argc, const char * argv[]) {
     string node_file   = input_prefix + "_nodes.txt";
     string branch_file = input_prefix + "_branches.txt";
     string mut_file    = input_prefix + "_muts.txt";
+    string counts_file = counts ? input_prefix + "_counts.txt" : "";
 
     if (map_file.empty()) {
         // Constant mutation rate: load topology and set uniform branch mutation rates
-        dag.load_dag(node_file, branch_file);
+        dag.load_dag(node_file, branch_file, counts_file);
         dag.compute_mutation_rates(m);
     } else {
         // Spatially varying mutation rate: load mutation map, then load ARG with per-branch rates
         Mutation_map mm = Mutation_map();
         mm.load_map(map_file);
-        dag.load_dag(node_file, branch_file, mm);
+        dag.load_dag(node_file, branch_file, mm, counts_file);
         m = mm.mean_rate(); // Use the genome-wide mean rate for Scaler calibration
     }
 
@@ -214,7 +219,7 @@ int main(int argc, const char * argv[]) {
     }
 
     // Map observed mutations from the mutations file
-    dag.map_mutations(mut_file);
+    if (!counts) dag.map_mutations(mut_file);
 
     dag.compute_root_lambda();
     dag.compute_non_root_lambda();

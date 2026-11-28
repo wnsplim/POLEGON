@@ -160,7 +160,11 @@ def write_root_branches(ts):
     return np.array(root_branches)
 
 
-def write_arg(ts, node_file, edge_file):
+def has_counts(ts):
+    return 'expected_mutations' in (ts.tables.edges.metadata_schema.schema or {}).get('properties', {})
+
+
+def write_arg(ts, node_file, edge_file, counts_file=None):
     node_time     = ts.tables.nodes.time
     branch_left   = ts.tables.edges.left
     branch_right  = ts.tables.edges.right
@@ -173,6 +177,12 @@ def write_arg(ts, node_file, edge_file):
     node_table = np.column_stack([node_time, is_sample])
     np.savetxt(node_file, node_table, fmt=['%.17e', '%d'])
     np.savetxt(edge_file, branch_table)
+    if counts_file is not None:
+        counts = np.array([(e.metadata['expected_mutations'], e.metadata['informed_bases'])
+                           for e in ts.edges()]).reshape(-1, 2)
+        root_counts = np.column_stack([np.zeros(len(root_branch_table)),
+                                       root_branch_table[:, 1] - root_branch_table[:, 0]])
+        np.savetxt(counts_file, np.vstack([counts, root_counts]))
 
 def write_muts(ts, mut_file):
     edges = ts.tables.edges
@@ -249,7 +259,9 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
     out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
     os.makedirs(out_dir, exist_ok=True)
     old_ts = tskit.load(input_file)
-    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt")
+    counts = has_counts(old_ts)
+    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
+              f"{work_prefix}_counts.txt" if counts else None)
     write_muts(old_ts, f"{work_prefix}_muts.txt")
     if tip_ages_file is not None:
         ages_ordered = tip_ages_to_ordered(tip_ages_file, old_ts)
@@ -276,6 +288,8 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
         "-seed",        f"{seed}",
         "-cores",       f"{cores}",
     ]
+    if counts:
+        polegon_command += ["-counts"]
     if no_mean:
         polegon_command += ["-no_mean"]
     if memory_safe:
@@ -300,7 +314,9 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
     out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
     os.makedirs(out_dir, exist_ok=True)
     old_ts = tskit.load(input_file)
-    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt")
+    counts = has_counts(old_ts)
+    write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
+              f"{work_prefix}_counts.txt" if counts else None)
     write_muts(old_ts, f"{work_prefix}_muts.txt")
     m  = average_mutation_rate(mutation_map)
     if tip_ages_file is not None:
@@ -328,6 +344,8 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
         "-seed",         f"{seed}",
         "-cores",        f"{cores}",
     ]
+    if counts:
+        polegon_command += ["-counts"]
     if no_mean:
         polegon_command += ["-no_mean"]
     if memory_safe:

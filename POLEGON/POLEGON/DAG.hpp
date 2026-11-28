@@ -65,8 +65,8 @@ public:
 
     DAG(double n);
 
-    void load_dag(string node_file, string branch_file);
-    void load_dag(string node_file, string branch_file, Mutation_map &mm);
+    void load_dag(string node_file, string branch_file, string counts_file = "");
+    void load_dag(string node_file, string branch_file, Mutation_map &mm, string counts_file = "");
     void map_mutations(string mut_file);
     void compute_mutation_rates(double theta);
     void compute_root_lambda();
@@ -92,8 +92,8 @@ public:
     void propose(int i, Distribution *d);
     int random_index();
     void load_nodes(string node_file);
-    void load_branches(string branch_file);
-    void load_branches(string branch_file, Mutation_map &mm);
+    void load_branches(string branch_file, string counts_file = "");
+    void load_branches(string branch_file, Mutation_map &mm, string counts_file = "");
     Branch *search_branch(Node *n1, Node *n2);
     double random_non_root_time(int i, double t0, double lb, double ub);
     double random_root_time(int i, double lb);

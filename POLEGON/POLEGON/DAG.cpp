@@ -17,14 +17,14 @@ DAG::DAG(double n) {
     Ne = n;
 }
 
-void DAG::load_dag(string node_file, string branch_file) {
+void DAG::load_dag(string node_file, string branch_file, string counts_file) {
     load_nodes(node_file);
-    load_branches(branch_file);
+    load_branches(branch_file, counts_file);
 }
 
-void DAG::load_dag(string node_file, string branch_file, Mutation_map &mm) {
+void DAG::load_dag(string node_file, string branch_file, Mutation_map &mm, string counts_file) {
     load_nodes(node_file);
-    load_branches(branch_file, mm);
+    load_branches(branch_file, mm, counts_file);
 }
 
 void DAG::map_mutations(string mut_file) {
@@ -448,33 +448,49 @@ void DAG::load_nodes(string node_file) {
 }
 
 // build CSR adjacency arrays
-void DAG::load_branches(string branch_file) {
+void DAG::load_branches(string branch_file, string counts_file) {
     ifstream fin(branch_file);
     if (!fin.good()) {
         cerr << "input file not found" << endl;
         exit(1);
     }
+    ifstream fcounts;
+    if (!counts_file.empty()) {
+        fcounts.open(counts_file);
+        if (!fcounts.good()) {
+            cerr << "input file not found" << endl;
+            exit(1);
+        }
+    }
     double x;
     double y;
     double p;
     double c;
+    double a;
+    double k;
     Node *un;
     Node *ln;
     Branch *b;
     map<pair<Node *, Node *>, double> branch_span = {};
+    map<pair<Node *, Node *>, double> branch_count = {};
     while (fin >> x >> y >> p >> c) {
+        a = y - x;
+        k = 0;
+        if (!counts_file.empty()) fcounts >> k >> a;
         if (p < 0) {
             un = root;
         } else {
             un = nodes[int(p)];
         }
         ln = nodes[int(c)];
-        branch_span[{ln, un}] += y - x;
+        branch_span[{ln, un}] += a;
+        branch_count[{ln, un}] += k;
     }
     for (auto &x : branch_span) {
         if (x.first.second != root) {
             b = new Branch(x.first.first, x.first.second);
             b->span = x.second;
+            b->mutation_count = branch_count[x.first];
             branches.push_back(b);
         }
     }
@@ -521,37 +537,54 @@ void DAG::load_branches(string branch_file) {
     }
 }
 
-void DAG::load_branches(string branch_file, Mutation_map &mm) {
+void DAG::load_branches(string branch_file, Mutation_map &mm, string counts_file) {
     ifstream fin(branch_file);
     if (!fin.good()) {
         cerr << "input file not found" << endl;
         exit(1);
     }
+    ifstream fcounts;
+    if (!counts_file.empty()) {
+        fcounts.open(counts_file);
+        if (!fcounts.good()) {
+            cerr << "input file not found" << endl;
+            exit(1);
+        }
+    }
     double x;
     double y;
     double p;
     double c;
+    double a;
+    double k;
     double m;
     Node *un;
     Node *ln;
     Branch *b;
     map<pair<Node *, Node *>, double> branch_span = {};
+    map<pair<Node *, Node *>, double> branch_count = {};
     map<pair<Node *, Node *>, double> branch_rates = {};
     while (fin >> x >> y >> p >> c) {
+        a = y - x;
+        k = 0;
+        if (!counts_file.empty()) fcounts >> k >> a;
         if (p < 0) {
             un = root;
         } else {
             un = nodes[int(p)];
         }
         ln = nodes[int(c)];
-        branch_span[{ln, un}] += y - x;
+        branch_span[{ln, un}] += a;
+        branch_count[{ln, un}] += k;
         m = mm.mutation_rate(x, y)*Ne;
+        if (!counts_file.empty()) m *= a/(y - x);
         branch_rates[{ln, un}] += m;
     }
     for (auto &x : branch_span) {
         if (x.first.second != root) {
             b = new Branch(x.first.first, x.first.second);
             b->span = x.second;
+            b->mutation_count = branch_count[x.first];
             b->mutation_rate = branch_rates[{b->lower_node, b->upper_node}];
             branches.push_back(b);
         }
