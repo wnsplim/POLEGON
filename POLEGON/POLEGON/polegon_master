@@ -6,9 +6,11 @@
 import numpy as np
 import pandas as pd
 import argparse
+import itertools
 import os
 import sys
 import subprocess
+import tempfile
 import tskit
 
 
@@ -308,7 +310,7 @@ def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_sourc
 
 def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bin,
                           input_file,
-                          output_prefix, tip_ages_file, gen_time, seed, cores, no_mean, memory_safe):
+                          output_prefix, tip_ages_file, gen_time, seed, cores, no_mean, memory_safe, Ne=None, extra=()):
     import tempfile
     work_prefix = output_prefix
     out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
@@ -330,7 +332,8 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
             if gen_time is None:
                 sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
             ages_ordered = [age * gen_time for age in ages_ordered]
-    Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
+    if Ne is None:
+        Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
     script_dir    = os.path.dirname(os.path.realpath(__file__))
     polegon_binary = os.path.join(script_dir, 'polegon')
     polegon_command = [
@@ -360,14 +363,14 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
             for age in ages_ordered:
                 f.write(f"{age}\n")
         polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts, stretches)
+    _run_polegon_binary(polegon_command + list(extra), work_prefix, output_prefix, old_ts, stretches)
     if tmp_tip_ages and os.path.exists(tmp_tip_ages):
         os.remove(tmp_tip_ages)
 
 
 def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, scaling_bin,
                          input_file, output_prefix, tip_ages_file,
-                         gen_time, seed, cores, no_mean, memory_safe):
+                         gen_time, seed, cores, no_mean, memory_safe, Ne=None, extra=()):
     import tempfile
     work_prefix = output_prefix
     out_dir = os.path.dirname(os.path.abspath(output_prefix)) or "."
@@ -390,7 +393,8 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
             if gen_time is None:
                 sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
             ages_ordered = [age * gen_time for age in ages_ordered]
-    Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
+    if Ne is None:
+        Ne = estimate_Ne(old_ts, m, ages_ordered, gen_time)
     script_dir    = os.path.dirname(os.path.realpath(__file__))
     polegon_binary = os.path.join(script_dir, 'polegon')
     polegon_command = [
@@ -420,9 +424,121 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
             for age in ages_ordered:
                 f.write(f"{age}\n")
         polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts, stretches)
+    _run_polegon_binary(polegon_command + list(extra), work_prefix, output_prefix, old_ts, stretches)
     if tmp_tip_ages and os.path.exists(tmp_tip_ages):
         os.remove(tmp_tip_ages)
+
+
+def read_blocks(blocks_file, length):
+    blocks = []
+    with open(blocks_file) as f:
+        for lineno, line in enumerate(f, 1):
+            w = line.split()
+            if not w:
+                continue
+            try:
+                left, right = float(w[0]), float(w[1])
+            except (ValueError, IndexError):
+                sys.exit(f"Error: -blocks {blocks_file} line {lineno}: expected 'left right'.")
+            if len(w) != 2 or not (left < right and left == (blocks[-1][1] if blocks else 0)):
+                sys.exit(f"Error: -blocks {blocks_file} line {lineno}: blocks must start at 0 and follow each other without gaps or overlaps.")
+            blocks.append((left, right))
+    if not blocks or blocks[-1][1] < length:
+        sys.exit(f"Error: -blocks {blocks_file}: the blocks end before the sequence length {length:.0f}.")
+    return [(left, min(right, length)) for left, right in blocks if left < length]
+
+
+def cut(ts, left, right):
+    part = ts.keep_intervals([[left, right]], simplify=False).dump_tables()
+    if has_counts(ts):
+        e = ts.tables.edges
+        ov = np.flatnonzero((e.left < right) & (e.right > left))
+        lo, hi = np.maximum(e.left[ov], left), np.minimum(e.right[ov], right)
+        md = [bytes(e.metadata[e.metadata_offset[i]:e.metadata_offset[i + 1]]) for i in ov]
+        for k in np.flatnonzero(hi - lo < e.right[ov] - e.left[ov]):
+            d = e.metadata_schema.decode_row(md[k])
+            share = (hi[k] - lo[k]) / (e.right[ov[k]] - e.left[ov[k]])
+            d['expected_mutations'] *= share
+            d['informed_bases'] *= share
+            md[k] = e.metadata_schema.validate_and_encode_row(d)
+        data, offset = tskit.pack_bytes(md)
+        part.edges.set_columns(left=lo, right=hi, parent=e.parent[ov], child=e.child[ov],
+                               metadata=data, metadata_offset=offset)
+    return part
+
+
+def stitch(outputs, n):
+    parts = [tskit.load(o).dump_tables() for o in outputs]
+    base = parts[0].copy()
+    base.edges.clear()
+    base.mutations.clear()
+    base.sites.clear()
+    base.nodes.truncate(n)
+    for part in parts:
+        mapping = np.full(part.nodes.num_rows, tskit.NULL, np.int32)
+        mapping[:n] = np.arange(n)
+        base.union(part, mapping, add_populations=False, check_shared_equality=False, record_provenance=False)
+        ancestral = tskit.unpack_strings(part.sites.ancestral_state, part.sites.ancestral_state_offset)
+        derived = tskit.unpack_strings(part.mutations.derived_state, part.mutations.derived_state_offset)
+        md, mo = part.mutations.metadata, part.mutations.metadata_offset
+        site_of = {p: k for k, p in enumerate(base.sites.position)}
+        for m in np.flatnonzero(part.mutations.node < n):
+            s = part.mutations.site[m]
+            p = part.sites.position[s]
+            if p not in site_of:
+                site_of[p] = base.sites.add_row(p, ancestral[s])
+            base.mutations.add_row(site=site_of[p], node=part.mutations.node[m], derived_state=derived[m],
+                                   metadata=base.mutations.metadata_schema.decode_row(bytes(md[mo[m]:mo[m + 1]])))
+    base.sort()
+    base.build_index()
+    base.compute_mutation_parents()
+    return base.tree_sequence()
+
+
+def merge(prefixes, sizes, output, n):
+    def present(suffix):
+        paths = [p + suffix for p in prefixes]
+        return paths if all(map(os.path.exists, paths)) else None
+    for suffix in ("_nodes.txt", "_posterior_mean_nodes.txt"):
+        paths = present(suffix)
+        if paths:
+            with open(output + suffix, 'w') as out:
+                for k, path in enumerate(paths):
+                    with open(path) as f:
+                        out.writelines(itertools.islice(f, 0 if k == 0 else n, None))
+    for suffix in ("_node_samples.txt", "_unrescaled_node_samples.txt"):
+        paths = present(suffix)
+        if paths:
+            files = [open(path) for path in paths]
+            with open(output + suffix, 'w') as out:
+                for rows in zip(*files):
+                    out.write(rows[0][:-1] + ''.join(r.split(' ', n)[n][:-1] for r in rows[1:]) + '\n')
+            for f in files:
+                f.close()
+    offsets = np.cumsum([0] + [k - n for k in sizes[:-1]])
+    for suffix, cols in (("_branches.txt", [2, 3]), ("_muts.txt", [1, 2]), ("_counts.txt", [])):
+        paths = present(suffix)
+        if paths:
+            width = 2 if cols == [] else 4
+            tables = []
+            for path, off in zip(paths, offsets):
+                a = np.loadtxt(path, ndmin=2) if os.path.getsize(path) else np.empty((0, width))
+                a[:, cols] = np.where(a[:, cols] >= n, a[:, cols] + off, a[:, cols])
+                tables.append(a)
+            np.savetxt(output + suffix, np.vstack(tables))
+
+
+def whole_input_Ne(ts, m, mutation_map, tip_ages_file, gen_time):
+    rate = m if mutation_map is None else average_mutation_rate(mutation_map)
+    if tip_ages_file is not None:
+        ages_ordered = tip_ages_to_ordered(tip_ages_file, ts)
+    else:
+        ages_ordered = extract_tip_ages_from_ts(ts)
+        if ages_ordered is not None:
+            if gen_time is None:
+                sys.exit("Error: -g (generation time) is required when the input tree sequence has heterochronous tip ages.")
+            ages_ordered = [age * gen_time for age in ages_ordered]
+    return estimate_Ne(ts, rate, ages_ordered, gen_time)
 
 
 def main():
@@ -461,6 +577,10 @@ def main():
                         help='Skip computing and writing the posterior mean.')
     parser.add_argument('-memory_safe', action='store_true',
                         help='Stream unrescaled samples to disk during MCMC and rescale in batches. Uses O(cores x nodes) memory instead of O(samples x nodes).')
+    parser.add_argument('-blocks', type=str, required=False, default='auto',
+                        help='auto, off, a block length in Mb, or a file of blocks with one "left right" per line (default: auto).')
+    parser.add_argument('-folds', type=int, required=False, default=5,
+                        help='Number of folds for -blocks auto (default: 5).')
 
     if len(sys.argv) == 1:
         parser.print_help(sys.stderr)
@@ -473,20 +593,61 @@ def main():
     if args.tip_ages is not None and args.g is None:
         parser.error("-g is required when -tip_ages is provided.")
 
-    if args.m_map is not None:
-        polegon_map_workflow(
-            args.m_map, args.burn_in, args.n_samples, args.thin,
-            args.scaling_rep, args.scaling_bin,
-            args.input, args.output,
-            args.tip_ages, args.g, args.seed, args.cores, args.no_mean, args.memory_safe
-        )
-    else:
-        polegon_rate_workflow(
-            args.m, args.burn_in, args.n_samples, args.thin,
-            args.scaling_rep, args.scaling_bin,
-            args.input, args.output,
-            args.tip_ages, args.g, args.seed, args.cores, args.no_mean, args.memory_safe
-        )
+    def run(input_file, output_prefix, seed, Ne=None, extra=()):
+        if args.m_map is not None:
+            polegon_map_workflow(
+                args.m_map, args.burn_in, args.n_samples, args.thin,
+                args.scaling_rep, args.scaling_bin,
+                input_file, output_prefix,
+                args.tip_ages, args.g, seed, args.cores, args.no_mean, args.memory_safe, Ne, extra
+            )
+        else:
+            polegon_rate_workflow(
+                args.m, args.burn_in, args.n_samples, args.thin,
+                args.scaling_rep, args.scaling_bin,
+                input_file, output_prefix,
+                args.tip_ages, args.g, seed, args.cores, args.no_mean, args.memory_safe, Ne, extra
+            )
+
+    if args.blocks == "off":
+        run(args.input, args.output, args.seed)
+        return
+    if args.blocks == "auto":
+        if args.folds < 2:
+            parser.error("-folds must be at least 2.")
+        if tskit.load(args.input).num_mutations == 0:
+            sys.exit("Error: -blocks auto needs the mutations of the input; use -blocks off, a block length or a block file.")
+        run(args.input, args.output, args.seed, extra=["-blocks_auto", "-folds", str(args.folds)])
+        return
+    ts = tskit.load(args.input)
+    length = ts.sequence_length
+    try:
+        step = float(args.blocks) * 1e6
+        blocks = [(x, min(x + step, length)) for x in np.arange(0, length, step)]
+    except ValueError:
+        blocks = read_blocks(args.blocks, length)
+    Ne = whole_input_Ne(ts, args.m, args.m_map, args.tip_ages, args.g)
+    samples = ts.samples()
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    os.makedirs(out_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        prefixes, sizes = [], []
+        for b, (left, right) in enumerate(blocks):
+            part = cut(ts, left, right)
+            if part.edges.num_rows == 0:
+                continue
+            nodes = np.union1d(part.edges.parent, part.edges.child)
+            part.subset(np.concatenate([samples, np.setdiff1d(nodes, samples)]),
+                        reorder_populations=False, remove_unreferenced=False)
+            part.sort()
+            prefix = os.path.join(tmp, f"block{b}")
+            part.tree_sequence().dump(prefix + "_input.trees")
+            run(prefix + "_input.trees", prefix, args.seed + b, Ne)
+            prefixes.append(prefix)
+            sizes.append(part.nodes.num_rows)
+        merge(prefixes, sizes, args.output, len(samples))
+        if all(os.path.exists(p + ".trees") for p in prefixes):
+            stitch([p + ".trees" for p in prefixes], len(samples)).dump(args.output + ".trees")
 
 if __name__ == "__main__":
     main()

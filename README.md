@@ -23,8 +23,10 @@ The following details to these arguments can be displayed if you simply type `po
 |**-input**|required|input tree sequence file. (e.g. `path/to/input.trees`)|
 |**-output**|required|output file prefix.|
 |**-m**|conditionally required|per base pair per generation mutation rate.|
-|**-g**|conditionally required|generation time in years. Required when `-tip_ages` is provided.|
 |**-m_map**|conditionally required|mutation rate map for the region.|
+|**-g**|conditionally required|generation time in years. Required when `-tip_ages` is provided.|
+|**-blocks**|optional|regions of the genome that are rescaled on their own. `auto` chooses them by cross-validation. See [Spatial blocks](#spatial-blocks) for `off`, a block length and a block file. Default: auto|
+|**-folds**|optional|number of folds of the cross-validation for `-blocks auto`. Default: 5|
 |**-burn_in**|optional|the number of MCMC burn-in iterations discarded. Default: 2500|
 |**-n_samples**|optional|the number of posterior ARG samples. Default: 1000|
 |**-thin**|optional|the number of thinning iterations in MCMC. Default: 10|
@@ -45,6 +47,35 @@ If you want to use a mutation map, rather than a constant mutation rate along th
 ```
 
 this means that the mutation rate between 0–100 kb is 1.2×10⁻⁸, and between 100–200 kb is 2×10⁻⁸. Each row specifies a genomic interval [start, end) and its per-bp per-generation mutation rate. The intervals must cover the full sequence without gaps, and the last end coordinate must be greater than or equal to the sequence length in the tree sequence file.
+
+# Spatial blocks
+Rescaling fits one time transformation to the whole input. When the recombination rate varies along the genome, the regions may need different transformations. By default, POLEGON finds these regions from the data:
+
+```
+polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks auto -folds 5
+```
+
+POLEGON cuts the genome into windows of 100 kb and merges adjacent windows into regions. It chooses the number of regions by cross-validation: the mutations are split at random into `-folds` parts. Each region then gets its own rescaling.
+
+With `-blocks off`, POLEGON rescales the whole input using the shared rescaling factor. With a block length or a block file, POLEGON dates and rescales each block of the genome on its own. Give the block length in Mb:
+
+```
+polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks 1
+```
+
+Or give your own blocks in a file:
+
+```
+polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks blocks.txt
+```
+
+Each line of the block file is one block: its left and its right position in bp. As in a mutation map file, the blocks must cover the whole sequence without gaps or overlaps, from 0 to at least the sequence length of the input. For example, for a 30 Mb sequence with a recombination map that changes at 5 Mb and at 12 Mb:
+
+```
+0 5000000
+5000000 12000000
+12000000 30000000
+```
 
 # Heterochronous samples (ancient DNA)
 For data sets containing samples from different time points (e.g., ancient DNA), provide the sampling ages and generation time:

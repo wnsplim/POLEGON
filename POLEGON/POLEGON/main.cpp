@@ -12,6 +12,7 @@
 #include <omp.h>
 #include "DAG.hpp"
 #include "Distribution.hpp"
+#include <numeric>
 #include "Scaler.hpp"
 #include "Mutation_map.hpp"
 #include "random_utils.hpp"
@@ -48,6 +49,10 @@ int main(int argc, const char * argv[]) {
     bool posterior_mean = true;   // whether to compute and write the posterior mean
     bool memory_safe = false;     // stream unrescaled samples to disk, rescale in batches
     bool counts = false;
+    bool blocks_auto = false;
+    string blocks_file = "";
+    int folds = 5;
+    double window = 1e5;
 
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
@@ -153,6 +158,36 @@ int main(int argc, const char * argv[]) {
         else if (arg == "-counts") {
             counts = true;
         }
+        else if (arg == "-blocks_auto") {
+            blocks_auto = true;
+        }
+        else if (arg == "-blocks_file") {
+            if (i + 1 >= argc || argv[i+1][0] == '-') {
+                cerr << "Error: -blocks_file flag cannot be empty. " << endl; exit(1);
+            }
+            blocks_file = argv[++i];
+        }
+        else if (arg == "-folds") {
+            if (i + 1 >= argc || argv[i+1][0] == '-') {
+                cerr << "Error: -folds flag cannot be empty. " << endl; exit(1);
+            }
+            try { folds = stoi(argv[++i]); }
+            catch (const invalid_argument&) {
+                cerr << "Error: -folds flag expects a number. " << endl; exit(1);
+            }
+            if (folds < 2) {
+                cerr << "Error: -folds must be at least 2. " << endl; exit(1);
+            }
+        }
+        else if (arg == "-window") {
+            if (i + 1 >= argc || argv[i+1][0] == '-') {
+                cerr << "Error: -window flag cannot be empty. " << endl; exit(1);
+            }
+            try { window = stod(argv[++i]); }
+            catch (const invalid_argument&) {
+                cerr << "Error: -window flag expects a number. " << endl; exit(1);
+            }
+        }
         else if (arg == "-tip_ages") {
             if (i + 1 >= argc || argv[i+1][0] == '-') {
                 cerr << "Error: -tip_ages flag cannot be empty. " << endl; exit(1);
@@ -198,6 +233,7 @@ int main(int argc, const char * argv[]) {
     string branch_file = input_prefix + "_branches.txt";
     string mut_file    = input_prefix + "_muts.txt";
     string counts_file = counts ? input_prefix + "_counts.txt" : "";
+    Mutation_map mm = Mutation_map();
 
     if (map_file.empty()) {
         // Constant mutation rate: load topology and set uniform branch mutation rates
@@ -205,7 +241,6 @@ int main(int argc, const char * argv[]) {
         dag.compute_mutation_rates(m);
     } else {
         // Spatially varying mutation rate: load mutation map, then load ARG with per-branch rates
-        Mutation_map mm = Mutation_map();
         mm.load_map(map_file);
         dag.load_dag(node_file, branch_file, mm, counts_file);
         m = mm.mean_rate(); // Use the genome-wide mean rate for Scaler calibration
@@ -239,6 +274,17 @@ int main(int argc, const char * argv[]) {
     Scaler base_scaler;
     base_scaler.num_bins = scaling_bin;
     base_scaler.compute_deltas(dag);
+    bool regions = blocks_auto || !blocks_file.empty();
+    if (regions) {
+        base_scaler.folds = folds;
+        dag.window = window;
+        dag.load_windows(branch_file, counts_file, mut_file, map_file.empty() ? nullptr : &mm);
+        if (blocks_auto && accumulate(dag.piece_mut.begin(), dag.piece_mut.end(), 0LL) == 0) {
+            cerr << "Error: -blocks_auto needs the mutations of the input." << endl;
+            exit(1);
+        }
+        if (!blocks_file.empty()) base_scaler.load_fixed_regions(dag, blocks_file);
+    }
 
     // ── memory-safe path: stream unrescaled samples to disk, rescale in batches ──
     if (memory_safe) {
@@ -290,6 +336,11 @@ int main(int argc, const char * argv[]) {
                 #pragma omp parallel for schedule(dynamic,1) num_threads(actual)
                 for (int s = 0; s < actual; s++) {
                     Scaler scaler = base_scaler;
+                    if (regions) {
+                        scaler.rescale_regions(dag, batch[s], Ne * m, scaling_rep,
+                                               (unsigned long long)seed*1000003ULL + done_count + s + 1);
+                        continue;
+                    }
                     for (int k = 0; k < scaling_rep; k++)
                         scaler.rescale(dag, batch[s], Ne * m);
                 }
@@ -351,8 +402,12 @@ int main(int argc, const char * argv[]) {
     #pragma omp parallel for schedule(dynamic,1) num_threads(dag.num_cores)
     for (int s = 0; s < num_samples; s++) {
         Scaler scaler = base_scaler;
-        for (int k = 0; k < scaling_rep; k++)
-            scaler.rescale(dag, all_raw[s], Ne * m);
+        if (regions) {
+            scaler.rescale_regions(dag, all_raw[s], Ne * m, scaling_rep, (unsigned long long)seed*1000003ULL + s + 1);
+        } else {
+            for (int k = 0; k < scaling_rep; k++)
+                scaler.rescale(dag, all_raw[s], Ne * m);
+        }
         int cnt;
         #pragma omp atomic capture
         cnt = ++done_count;

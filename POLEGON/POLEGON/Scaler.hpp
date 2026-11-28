@@ -10,6 +10,7 @@
 #define Scaler_hpp
 
 #include <stdio.h>
+#include <random>
 #include "DAG.hpp"
 
 class Scaler {
@@ -28,6 +29,10 @@ public:
     vector<double> observed_arg_length = {};
     vector<double> scaling_factors = {};
 
+    int folds = 5;
+    double beta = 1;
+    vector<pair<int, int>> fixed_regions = {};
+
     Scaler();
 
     void compute_deltas(DAG &dag);
@@ -37,6 +42,16 @@ public:
     void map_mutations(DAG &dag, const vector<double> &times);
     void apply_scaling_factors(DAG &dag, vector<double> &times) const;
     void rescale(DAG &dag, vector<double> &times, double theta);
+
+    void lift(DAG &dag, vector<double> &times) const;
+    void load_fixed_regions(const DAG &dag, string blocks_file);
+    void map_cells(const DAG &dag, const vector<double> &times, const vector<double> &w, bool rate,
+                   vector<double> &out) const;
+    vector<pair<int, int>> choose_regions(const DAG &dag, const vector<double> &times, double theta,
+                                          unsigned long long fold_seed) const;
+    void apply_region_factors(DAG &dag, vector<double> &times, const vector<pair<int, int>> &regions,
+                              const vector<double> &O, const vector<double> &E, double theta) const;
+    void rescale_regions(DAG &dag, vector<double> &times, double theta, int rounds, unsigned long long seed);
 
 };
 

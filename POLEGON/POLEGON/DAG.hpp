@@ -61,6 +61,13 @@ public:
     vector<double> root_lambda      = {};
     vector<double> non_root_lambda  = {};
 
+    double window = 1e5;
+    int num_windows = 0;
+    vector<int>    piece_lower = {}, piece_upper = {}, piece_window = {}, piece_mut = {};
+    vector<double> piece_exposure = {}, piece_span = {}, piece_count = {};
+    vector<int>    window_start = {}, window_index = {};
+    vector<double> window_weight = {};
+
     int updates = 0;
 
     DAG(double n);
@@ -68,6 +75,7 @@ public:
     void load_dag(string node_file, string branch_file, string counts_file = "");
     void load_dag(string node_file, string branch_file, Mutation_map &mm, string counts_file = "");
     void map_mutations(string mut_file);
+    void load_windows(string branch_file, string counts_file, string mut_file, Mutation_map *mm);
     void compute_mutation_rates(double theta);
     void compute_root_lambda();
     void compute_non_root_lambda();

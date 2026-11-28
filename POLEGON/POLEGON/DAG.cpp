@@ -674,3 +674,88 @@ double DAG::median(std::vector<double>& vec) {
     nth_element(temp.begin(), temp.begin() + size/2, temp.end());
     return temp[size/2];
 }
+
+void DAG::load_windows(string branch_file, string counts_file, string mut_file, Mutation_map *mm) {
+    int n = (int)nodes.size();
+    bool with_counts = !counts_file.empty();
+    ifstream fin(branch_file), fcounts, fmut(mut_file);
+    if (with_counts) fcounts.open(counts_file);
+    struct Row { double x, y; int p, c; double k, a; };
+    vector<Row> rows;
+    double x, y, p, c, k, a, L = 0;
+    while (fin >> x >> y >> p >> c) {
+        k = 0;
+        a = y - x;
+        if (with_counts) fcounts >> k >> a;
+        if (p < 0) continue;
+        rows.push_back({x, y, (int)p, (int)c, k, a});
+        L = max(L, y);
+    }
+    num_windows = (int)ceil(L/window);
+    double mean = mm ? mm->mean_rate() : 1;
+    unordered_map<long long, int> index;
+    for (const Row &r : rows) {
+        int lo = (int)floor(r.x/window), hi = (int)ceil(r.y/window) - 1;
+        for (int g = lo; g <= hi; g++) {
+            double a0 = max(r.x, g*window), b0 = min(r.y, (g + 1)*window);
+            if (b0 <= a0) continue;
+            double share = (b0 - a0)/(r.y - r.x);
+            double expo = with_counts ? r.a*share : b0 - a0;
+            if (mm) expo = (with_counts ? r.a/(r.y - r.x) : 1.0)*mm->mutation_rate(a0, b0)/mean;
+            long long key = ((long long)r.c*n + r.p)*num_windows + g;
+            auto it = index.find(key);
+            int i;
+            if (it == index.end()) {
+                i = (int)piece_lower.size();
+                index[key] = i;
+                piece_lower.push_back(r.c);
+                piece_upper.push_back(r.p);
+                piece_window.push_back(g);
+                piece_exposure.push_back(0);
+                piece_span.push_back(0);
+                piece_count.push_back(0);
+                piece_mut.push_back(0);
+            } else {
+                i = it->second;
+            }
+            piece_exposure[i] += expo;
+            piece_span[i] += b0 - a0;
+            if (with_counts) piece_count[i] += r.k*share;
+        }
+    }
+    double pos, n1, n2, s;
+    long long used = 0, outside = 0;
+    while (fmut >> pos >> n1 >> n2 >> s) {
+        if (n2 < 0) continue;
+        long long key = ((long long)n1*n + (long long)n2)*num_windows + (long long)floor(pos/window);
+        auto it = index.find(key);
+        if (it == index.end()) {
+            outside++;
+            continue;
+        }
+        piece_mut[it->second]++;
+        if (!with_counts) piece_count[it->second] += 1;
+        used++;
+    }
+    vector<vector<pair<int, double>>> weights(n);
+    for (size_t i = 0; i < piece_lower.size(); i++) weights[piece_upper[i]].push_back({piece_window[i], piece_span[i]});
+    window_start.assign(n + 1, 0);
+    for (int v = 0; v < n; v++) {
+        auto &wv = weights[v];
+        sort(wv.begin(), wv.end());
+        vector<pair<int, double>> merged;
+        double total = 0;
+        for (auto &e : wv) {
+            if (!merged.empty() && merged.back().first == e.first) merged.back().second += e.second;
+            else merged.push_back(e);
+            total += e.second;
+        }
+        for (auto &e : merged) {
+            window_index.push_back(e.first);
+            window_weight.push_back(e.second/total);
+        }
+        window_start[v + 1] = (int)window_index.size();
+    }
+    cout << "Windows: " << num_windows << " of " << window << " bp, " << piece_lower.size() << " edge-window pieces, "
+         << used << " mutations (" << outside << " on edges outside the input)" << endl;
+}
