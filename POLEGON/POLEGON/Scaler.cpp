@@ -112,6 +112,7 @@ void Scaler::apply_scaling_factors(DAG &dag, vector<double> &times) const {
     const vector<double> &og = old_grid;
     for (int i = 0; i < n; i++) {
         if (dag.nodes[i]->is_sample) continue;
+        if (dag.parent_start[i] == dag.parent_start[i+1] && dag.child_start[i] == dag.child_start[i+1]) continue;
         int k = (int)(upper_bound(og.begin(), og.end(), times[i]) - og.begin()) - 1;
         k = min(max(k, 0), num_bins - 1);
         times[i] = new_grid[k] + scaling_factors[k]*(times[i] - og[k]);

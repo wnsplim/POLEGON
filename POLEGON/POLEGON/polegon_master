@@ -164,13 +164,62 @@ def has_counts(ts):
     return 'expected_mutations' in (ts.tables.edges.metadata_schema.schema or {}).get('properties', {})
 
 
-def write_arg(ts, node_file, edge_file, counts_file=None):
+def read_counts(ts):
+    return np.array([(e.metadata['expected_mutations'], e.metadata['informed_bases'])
+                     for e in ts.edges()]).reshape(-1, 2)
+
+
+def merge_intervals(ivs):
+    out = []
+    for lo, hi in sorted(ivs):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
+def inside(left, right, stretches):
+    if not stretches:
+        return np.zeros(len(left), bool)
+    s = np.array(stretches)
+    i = np.searchsorted(s[:, 0], left, side='right') - 1
+    out = np.zeros(len(left), bool)
+    ok = i >= 0
+    out[ok] = right[ok] <= s[i[ok], 1]
+    return out
+
+
+def empty_stretches(ts, informed):
+    t = ts.tables
+    stretches = []
+    while True:
+        keep = ~inside(t.edges.left, t.edges.right, stretches)
+        exposure = np.bincount(t.edges.parent[keep], weights=informed[keep], minlength=ts.num_nodes)
+        tables = ts.dump_tables()
+        tables.edges.set_columns(left=t.edges.left[keep], right=t.edges.right[keep],
+                                 parent=t.edges.parent[keep], child=t.edges.child[keep])
+        if stretches:
+            tables.delete_intervals(stretches, simplify=False, record_provenance=False)
+        tables.sort()
+        new = [list(tree.interval) for tree in tables.tree_sequence().trees()
+               if any(exposure[r] == 0 for r in tree.roots if tree.num_children(r) > 0)]
+        if not new:
+            if stretches:
+                print(f"Emptied {len(stretches)} stretches, {sum(hi - lo for lo, hi in stretches):.0f} bp in total.")
+            return stretches, keep
+        stretches = merge_intervals(stretches + new)
+
+
+def write_arg(ts, node_file, edge_file, counts_file=None, counts=None, keep=None):
+    if keep is None:
+        keep = np.ones(ts.num_edges, bool)
     node_time     = ts.tables.nodes.time
     branch_left   = ts.tables.edges.left
     branch_right  = ts.tables.edges.right
     branch_parent = ts.tables.edges.parent
     branch_child  = ts.tables.edges.child
-    branch_table  = np.array([branch_left, branch_right, branch_parent, branch_child]).T
+    branch_table  = np.array([branch_left, branch_right, branch_parent, branch_child]).T[keep]
     root_branch_table = write_root_branches(ts)
     branch_table      = np.vstack([branch_table, root_branch_table])
     is_sample  = ((ts.tables.nodes.flags & tskit.NODE_IS_SAMPLE) != 0).astype(int)
@@ -178,11 +227,9 @@ def write_arg(ts, node_file, edge_file, counts_file=None):
     np.savetxt(node_file, node_table, fmt=['%.17e', '%d'])
     np.savetxt(edge_file, branch_table)
     if counts_file is not None:
-        counts = np.array([(e.metadata['expected_mutations'], e.metadata['informed_bases'])
-                           for e in ts.edges()]).reshape(-1, 2)
         root_counts = np.column_stack([np.zeros(len(root_branch_table)),
                                        root_branch_table[:, 1] - root_branch_table[:, 0]])
-        np.savetxt(counts_file, np.vstack([counts, root_counts]))
+        np.savetxt(counts_file, np.vstack([counts[keep], root_counts]))
 
 def write_muts(ts, mut_file):
     edges = ts.tables.edges
@@ -200,10 +247,18 @@ def write_muts(ts, mut_file):
                                  parent[record[on_edge]], np.ones(on_edge.sum())])
     np.savetxt(mut_file, mut_table)
 
-def read_mts(input_ts, node_file):
+def read_mts(input_ts, node_file, stretches=()):
     tables = input_ts.dump_tables()
     tables.nodes.time = np.loadtxt(node_file)
     tables.mutations.time = np.full(tables.mutations.num_rows, tskit.UNKNOWN_TIME)
+    if stretches:
+        e = tables.edges
+        whole = set(zip(e.left, e.right, e.parent, e.child))
+        tables.delete_intervals(stretches, simplify=False, record_provenance=False)
+        e = tables.edges
+        md, mo = e.metadata, e.metadata_offset
+        e.packset_metadata([bytes(md[mo[i]:mo[i + 1]]) if (e.left[i], e.right[i], e.parent[i], e.child[i]) in whole
+                            else b'' for i in range(e.num_rows)])
     tables.sort()
     tables.build_index()
     src = input_ts.tables
@@ -234,7 +289,7 @@ def read_mts(input_ts, node_file):
     return tables.tree_sequence()
 
 
-def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_source=None):
+def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_source=None, stretches=()):
     print("Run POLEGON command: " + ' '.join(polegon_command))
     result = subprocess.run(polegon_command)
     if result.returncode != 0:
@@ -247,7 +302,7 @@ def _run_polegon_binary(polegon_command, work_prefix, output_prefix, label_sourc
               f"(skipping {output_prefix}.trees). "
               f"This is expected with -scaling_rep 0 or -no_mean.")
         return
-    new_ts = read_mts(label_source, new_node_file)
+    new_ts = read_mts(label_source, new_node_file, stretches)
     new_ts.dump(output_prefix + ".trees")
 
 
@@ -260,8 +315,12 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
     os.makedirs(out_dir, exist_ok=True)
     old_ts = tskit.load(input_file)
     counts = has_counts(old_ts)
+    stretches, keep, table = [], None, None
+    if counts:
+        table = read_counts(old_ts)
+        stretches, keep = empty_stretches(old_ts, table[:, 1])
     write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
-              f"{work_prefix}_counts.txt" if counts else None)
+              f"{work_prefix}_counts.txt" if counts else None, table, keep)
     write_muts(old_ts, f"{work_prefix}_muts.txt")
     if tip_ages_file is not None:
         ages_ordered = tip_ages_to_ordered(tip_ages_file, old_ts)
@@ -301,7 +360,7 @@ def polegon_rate_workflow(m, burn_in, num_samples, thin, scaling_rep, scaling_bi
             for age in ages_ordered:
                 f.write(f"{age}\n")
         polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts)
+    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts, stretches)
     if tmp_tip_ages and os.path.exists(tmp_tip_ages):
         os.remove(tmp_tip_ages)
 
@@ -315,8 +374,12 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
     os.makedirs(out_dir, exist_ok=True)
     old_ts = tskit.load(input_file)
     counts = has_counts(old_ts)
+    stretches, keep, table = [], None, None
+    if counts:
+        table = read_counts(old_ts)
+        stretches, keep = empty_stretches(old_ts, table[:, 1])
     write_arg(old_ts, f"{work_prefix}_nodes.txt", f"{work_prefix}_branches.txt",
-              f"{work_prefix}_counts.txt" if counts else None)
+              f"{work_prefix}_counts.txt" if counts else None, table, keep)
     write_muts(old_ts, f"{work_prefix}_muts.txt")
     m  = average_mutation_rate(mutation_map)
     if tip_ages_file is not None:
@@ -357,7 +420,7 @@ def polegon_map_workflow(mutation_map, burn_in, num_samples, thin, scaling_rep, 
             for age in ages_ordered:
                 f.write(f"{age}\n")
         polegon_command += ["-tip_ages", tmp_tip_ages, "-g", f"{gen_time}"]
-    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts)
+    _run_polegon_binary(polegon_command, work_prefix, output_prefix, old_ts, stretches)
     if tmp_tip_ages and os.path.exists(tmp_tip_ages):
         os.remove(tmp_tip_ages)
 

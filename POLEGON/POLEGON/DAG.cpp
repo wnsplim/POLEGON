@@ -139,6 +139,9 @@ void DAG::compute_internal_by_time() {
 // Chromatic decomposition (Matula & Beck 1983)
 void DAG::compute_coloring() {
     int n = (int)nodes.size();
+    perm_cache.erase(remove_if(perm_cache.begin(), perm_cache.end(), [this](int i) {
+        return parent_start[i] == parent_start[i+1] && child_start[i] == child_start[i+1];
+    }), perm_cache.end());
 
     // Build deduplicated adjacency
     vector<vector<int>> adj(n);
@@ -348,8 +351,9 @@ double DAG::fast_acceptance_ratio(int i, double t0, double t1) {
         double mut_rate = parent_mut_rate[k];
         double rate_0   = (upper_t - t0) * mut_rate;
         double rate_1   = (upper_t - t1) * mut_rate;
-        w0 += count*log(rate_0); w0 -= rate_0;
-        w1 += count*log(rate_1); w1 -= rate_1;
+        if (count > 0) { w0 += count*log(rate_0); w1 += count*log(rate_1); }
+        w0 -= rate_0;
+        w1 -= rate_1;
     }
     for (int k = child_start[i]; k < child_start[i+1]; k++) {
         double lower_t  = nodes[child_lower_idx[k]]->time;
@@ -357,8 +361,9 @@ double DAG::fast_acceptance_ratio(int i, double t0, double t1) {
         double mut_rate = child_mut_rate[k];
         double rate_0   = (t0 - lower_t) * mut_rate;
         double rate_1   = (t1 - lower_t) * mut_rate;
-        w0 += count*log(rate_0); w0 -= rate_0;
-        w1 += count*log(rate_1); w1 -= rate_1;
+        if (count > 0) { w0 += count*log(rate_0); w1 += count*log(rate_1); }
+        w0 -= rate_0;
+        w1 -= rate_1;
     }
     return exp(w1 - w0);
 }
@@ -654,7 +659,8 @@ Branch *DAG::search_branch(Node *n1, Node *n2) {
 // Draws Exp(1/non_root_lambda) above lb, truncated at ub
 double DAG::random_non_root_time(int i, double t0, double lb, double ub) {
     double lam = non_root_lambda[i];
-    return lb - lam*log1p(-uniform_random()*(1 - exp(-(ub - lb)/lam)));
+    if (isinf(lam)) return lb + (ub - lb)*uniform_random();
+    return lb - lam*log1p(uniform_random()*expm1(-(ub - lb)/lam));
 }
 
 // Draws Exp(1/root_lambda) above lb
