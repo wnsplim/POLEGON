@@ -514,6 +514,8 @@ void DAG::load_windows(const vector<double> &branch_table, const vector<double> 
     }
     if (window_edges.empty()) {
         for (int g = 0; g <= (int)ceil(L/window); g++) window_edges.push_back(g*window);
+        if (merge_short_last && window_edges.size() > 2 && L - window_edges[window_edges.size() - 2] < 0.3*window)
+            window_edges.erase(window_edges.end() - 2);
     } else {
         while (window_edges.size() > 2 && window_edges[window_edges.size() - 2] >= L) window_edges.pop_back();
     }

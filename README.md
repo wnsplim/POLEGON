@@ -57,7 +57,7 @@ polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks
 
 POLEGON cuts the genome into windows of 100 kb and merges adjacent windows into regions. It chooses the number of regions by cross-validation: the mutations are split at random into `-folds` parts. Each region then gets its own rescaling.
 
-With `-blocks off`, POLEGON rescales the whole input using the shared rescaling factor. With a block length or a block file, each block becomes a region which gets its own rescaling factor. Give the block length in Mb:
+With `-blocks off`, POLEGON rescales the whole input using the shared rescaling factor. With a block length or a block file, each block becomes a region which gets its own rescaling factor. Give the block length in Mb. A last block shorter than 30% of this length will be merged with the nearest block:
 
 ```
 polegon_master -m mutation_rate -input input.trees -output output_prefix -blocks 1

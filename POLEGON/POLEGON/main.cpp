@@ -277,6 +277,7 @@ int main(int argc, const char * argv[]) {
     if (regions) {
         base_scaler.folds = folds;
         dag.window = blocks_length > 0 ? blocks_length : window;
+        dag.merge_short_last = blocks_length > 0;
         if (!blocks_file.empty()) {
             ifstream fin(blocks_file);
             double left, right = 0;
